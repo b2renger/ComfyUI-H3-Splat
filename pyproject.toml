@@ -1,0 +1,14 @@
+[project]
+name = "comfyui-h3-splat"
+description = "Turn MiniMax H3 orbit videos into a 3D Gaussian splat inside ComfyUI: VGGT-1B cameras, gsplat training, and a refine that redraws the splat's own renders with H3. Powers the 1-click image -> Gaussian splat workflows."
+version = "0.1.0"
+license = { file = "LICENSE" }
+dependencies = ["ninja", "huggingface_hub"]
+
+[project.urls]
+Repository = "https://github.com/tazmannner/ComfyUI-H3-Splat"
+
+[tool.comfy]
+PublisherId = "tazmannner"
+DisplayName = "H3 Splat"
+Icon = ""
