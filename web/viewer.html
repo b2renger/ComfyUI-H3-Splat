@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no"/>
+<title>H3 3D Gaussian Splat Viewer</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #969696; font-family: system-ui, -apple-system, sans-serif; color: #f4f4f6; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #bar {
+    position: fixed; top: 6px; left: 6px; right: 6px; z-index: 10;
+    display: flex; flex-wrap: wrap; gap: 4px; align-items: center;
+    background: rgba(18, 20, 26, 0.80); backdrop-filter: blur(6px);
+    padding: 6px 8px; border-radius: 8px; border: 1px solid rgba(255,255,255,0.12);
+    font-size: 11px;
+  }
+  button, select {
+    background: #272b36; color: #f4f4f6; border: 1px solid rgba(255,255,255,0.16);
+    border-radius: 5px; padding: 3px 6px; font-size: 11px; cursor: pointer;
+  }
+  button:hover { background: #374151; }
+  button.active { background: #2563eb; border-color: #60a5fa; }
+  select { max-width: 240px; }
+  #status {
+    position: fixed; bottom: 6px; left: 6px; z-index: 10;
+    background: rgba(18, 20, 26, 0.72); padding: 3px 8px; border-radius: 6px;
+    font-size: 11px; color: #cbd5e1; pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="bar">
+  <select id="sel" style="display:none"></select>
+  <button onclick="jump(0,5)">Front</button>
+  <button onclick="jump(180,5)">Back</button>
+  <button onclick="jump(90,5)">Side</button>
+  <button onclick="jump(0,45)">+45°</button>
+  <button onclick="jump(0,80)">+80°</button>
+  <button onclick="jump(0,-20)">-20°</button>
+  <button onclick="jump(0,-42)">-42°</button>
+  <button id="btnSpin" onclick="toggleSpin()">Spin</button>
+  <button onclick="cycleBg()">BG</button>
+  <button onclick="resetCam()">Reset</button>
+  <button id="btnPop" onclick="popout()" title="Open full tab">↗</button>
+</div>
+<div id="status">Waiting for splat...</div>
+
+<script>
+const params = new URLSearchParams(location.search);
+const isEmbed = params.get('embed') === '1';
+if (!isEmbed) document.getElementById('btnPop').style.display = 'none';
+
+const canvas = document.getElementById('gl');
+const gl = canvas.getContext('webgl2', { antialias: false, alpha: false, preserveDrawingBuffer: false });
+if (!gl) { document.getElementById('status').textContent = 'WebGL2 unavailable'; throw new Error('No WebGL2'); }
+
+const BGS = [[0.59,0.59,0.59], [0.09,0.10,0.13], [0.94,0.94,0.95]];
+let bgIdx = 0;
+let cam = { az: 0, el: 5, dist: 1.05, tx: 0, ty: 0, tz: 0, fov: 40 };
+let spinning = false;
+let splat = null;
+let currentFile = params.get('file') || '';
+
+function jump(az, el) { cam.az = az; cam.el = el; cam.tx = 0; cam.ty = 0; cam.tz = 0; }
+function resetCam() { cam = { az: 0, el: 5, dist: 1.05, tx: 0, ty: 0, tz: 0, fov: 40 }; }
+function toggleSpin() { spinning = !spinning; document.getElementById('btnSpin').classList.toggle('active', spinning); }
+function cycleBg() { bgIdx = (bgIdx + 1) % BGS.length; }
+function popout() {
+  const url = '/h3splat/viewer' + (currentFile ? ('?file=' + encodeURIComponent(currentFile)) : '');
+  window.open(url, '_blank');
+}
+
+const vsSrc = `#version 300 es
+precision highp float;
+precision highp int;
+layout(location=0) in vec2 aQuad;
+layout(location=1) in uint aIndex;
+
+uniform highp sampler2D uTexPos;
+uniform highp sampler2D uTexCovA;
+uniform highp sampler2D uTexCovB;
+uniform highp sampler2D uTexColB;
+uniform int uTexW;
+uniform mat4 uView;
+uniform mat4 uProj;
+uniform vec2 uFocal;
+uniform vec2 uViewport;
+
+out vec2 vPos;
+out vec4 vColor;
+
+void main() {
+  int idx = int(aIndex);
+  ivec2 tc = ivec2(idx % uTexW, idx / uTexW);
+  vec4 pOpa = texelFetch(uTexPos, tc, 0);
+  vec4 cA = texelFetch(uTexCovA, tc, 0);
+  vec4 cB = texelFetch(uTexCovB, tc, 0);
+  float cBlue = texelFetch(uTexColB, tc, 0).x;
+
+  vec4 camPos = uView * vec4(pOpa.xyz, 1.0);
+  if (camPos.z <= 0.05) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+
+  mat3 Vrk = mat3(
+    cA.x, cA.y, cA.z,
+    cA.y, cB.x, cB.y,
+    cA.z, cB.y, cB.z
+  );
+  float limx = 1.3 * (uViewport.x * 0.5 / uFocal.x);
+  float limy = 1.3 * (uViewport.y * 0.5 / uFocal.y);
+  float txtz = clamp(camPos.x / camPos.z, -limx, limx);
+  float tytz = clamp(camPos.y / camPos.z, -limy, limy);
+  mat3 J = mat3(
+    uFocal.x / camPos.z, 0.0, 0.0,
+    0.0, uFocal.y / camPos.z, 0.0,
+    -(uFocal.x * txtz) / camPos.z, -(uFocal.y * tytz) / camPos.z, 0.0
+  );
+  mat3 T = J * mat3(uView);
+  mat3 cov2d = T * Vrk * transpose(T);
+
+  float detOrig = max(1e-12, cov2d[0][0] * cov2d[1][1] - cov2d[0][1] * cov2d[0][1]);
+  float a = cov2d[0][0] + 0.3;
+  float b = cov2d[0][1];
+  float c = cov2d[1][1] + 0.3;
+  float det = a * c - b * b;
+  if (det <= 1e-12) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  float aaComp = sqrt(clamp(detOrig / det, 0.0, 1.0));
+
+  float mid = 0.5 * (a + c);
+  float disc = sqrt(max(1e-6, mid * mid - det));
+  float lam1 = mid + disc;
+  float lam2 = max(1e-4, mid - disc);
+
+  vec2 dvec = vec2(b, lam1 - a);
+  vec2 diag = length(dvec) < 1e-6 ? vec2(1.0, 0.0) : normalize(dvec);
+  vec2 maj = min(sqrt(lam1), 1024.0) * diag;
+  vec2 minA = min(sqrt(lam2), 1024.0) * vec2(diag.y, -diag.x);
+
+  vec4 clip = uProj * camPos;
+  vec2 ndc = clip.xy / clip.w;
+  vec2 off = (aQuad.x * maj + aQuad.y * minA) * 2.5 * (2.0 / uViewport);
+  gl_Position = vec4(ndc.x + off.x, -ndc.y - off.y, clip.z / clip.w, 1.0);
+  vPos = aQuad * 2.5;
+  vColor = vec4(cA.w, cB.w, cBlue, pOpa.w * aaComp);
+}
+`;
+
+const fsSrc = `#version 300 es
+precision highp float;
+in vec2 vPos;
+in vec4 vColor;
+out vec4 fragColor;
+void main() {
+  float r2 = dot(vPos, vPos);
+  if (r2 > 6.25) discard;
+  float alpha = exp(-0.5 * r2) * vColor.a;
+  if (alpha < 1.0 / 255.0) discard;
+  fragColor = vec4(vColor.rgb * alpha, alpha);
+}
+`;
+
+function compile(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src); gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+  return s;
+}
+const prog = gl.createProgram();
+gl.attachShader(prog, compile(gl.VERTEX_SHADER, vsSrc));
+gl.attachShader(prog, compile(gl.FRAGMENT_SHADER, fsSrc));
+gl.linkProgram(prog);
+gl.useProgram(prog);
+
+const loc = {
+  uTexPos: gl.getUniformLocation(prog, 'uTexPos'),
+  uTexCovA: gl.getUniformLocation(prog, 'uTexCovA'),
+  uTexCovB: gl.getUniformLocation(prog, 'uTexCovB'),
+  uTexColB: gl.getUniformLocation(prog, 'uTexColB'),
+  uTexW: gl.getUniformLocation(prog, 'uTexW'),
+  uView: gl.getUniformLocation(prog, 'uView'),
+  uProj: gl.getUniformLocation(prog, 'uProj'),
+  uFocal: gl.getUniformLocation(prog, 'uFocal'),
+  uViewport: gl.getUniformLocation(prog, 'uViewport'),
+};
+
+const vao = gl.createVertexArray();
+gl.bindVertexArray(vao);
+const quadBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+gl.enableVertexAttribArray(0);
+gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+const idxBuf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, idxBuf);
+gl.enableVertexAttribArray(1);
+gl.vertexAttribIPointer(1, 1, gl.UNSIGNED_INT, 0, 0);
+gl.vertexAttribDivisor(1, 1);
+
+const texPos = gl.createTexture(), texCovA = gl.createTexture(), texCovB = gl.createTexture(), texColB = gl.createTexture();
+function uploadTexF32(tex, data, w, h, singleCh=false) {
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.texImage2D(gl.TEXTURE_2D, 0, singleCh ? gl.R32F : gl.RGBA32F, w, h, 0, singleCh ? gl.RED : gl.RGBA, gl.FLOAT, data);
+}
+
+async function loadPly(filePath) {
+  if (!filePath) return;
+  currentFile = filePath;
+  document.getElementById('status').textContent = 'Loading PLY...';
+  const resp = await fetch('/h3splat/ply?file=' + encodeURIComponent(filePath));
+  if (!resp.ok) { document.getElementById('status').textContent = 'Error loading PLY (' + resp.status + ')'; return; }
+  const buf = await resp.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  const headStr = new TextDecoder().decode(bytes.subarray(0, Math.min(8192, bytes.length)));
+  const endMarker = 'end_header\n';
+  const headerEnd = headStr.indexOf(endMarker) + endMarker.length;
+  const lines = headStr.slice(0, headerEnd).split('\n');
+  let count = 0; const props = [];
+  for (const l of lines) {
+    if (l.startsWith('element vertex')) count = parseInt(l.split(/\s+/)[2], 10);
+    else if (l.startsWith('property')) props.push(l.split(/\s+/)[2]);
+  }
+  const stride = props.length;
+  const pIdx = Object.fromEntries(props.map((p, i) => [p, i]));
+  const fv = new Float32Array(buf, headerEnd, count * stride);
+
+  const texW = 2048, texH = Math.ceil(count / texW);
+  const posArr = new Float32Array(count * 3);
+  const posTex = new Float32Array(texW * texH * 4);
+  const covATex = new Float32Array(texW * texH * 4);
+  const covBTex = new Float32Array(texW * texH * 4);
+  const colBTex = new Float32Array(texW * texH);
+
+  const ix=pIdx.x, iy=pIdx.y, iz=pIdx.z, is0=pIdx.scale_0, is1=pIdx.scale_1, is2=pIdx.scale_2;
+  const ir0=pIdx.rot_0, ir1=pIdx.rot_1, ir2=pIdx.rot_2, ir3=pIdx.rot_3;
+  const idc0=pIdx.f_dc_0, idc1=pIdx.f_dc_1, idc2=pIdx.f_dc_2, iop=pIdx.opacity;
+  const SH_C0 = 0.28209479177387814;
+
+  for (let i = 0; i < count; i++) {
+    const o = i * stride;
+    const x = fv[o+ix], y = fv[o+iy], z = fv[o+iz];
+    const opa = 1.0 / (1.0 + Math.exp(-fv[o+iop]));
+    posArr[i*3]=x; posArr[i*3+1]=y; posArr[i*3+2]=z;
+    posTex[i*4]=x; posTex[i*4+1]=y; posTex[i*4+2]=z; posTex[i*4+3]=opa;
+
+    const sx=Math.exp(fv[o+is0]), sy=Math.exp(fv[o+is1]), sz=Math.exp(fv[o+is2]);
+    let qw=fv[o+ir0], qx=fv[o+ir1], qy=fv[o+ir2], qz=fv[o+ir3];
+    const qn = Math.hypot(qw, qx, qy, qz) || 1;
+    qw/=qn; qx/=qn; qy/=qn; qz/=qn;
+
+    const r00=(1-2*(qy*qy+qz*qz))*sx, r01=2*(qx*qy-qw*qz)*sy, r02=2*(qx*qz+qw*qy)*sz;
+    const r10=2*(qx*qy+qw*qz)*sx, r11=(1-2*(qx*qx+qz*qz))*sy, r12=2*(qy*qz-qw*qx)*sz;
+    const r20=2*(qx*qz-qw*qy)*sx, r21=2*(qy*qz+qw*qx)*sy, r22=(1-2*(qx*qx+qy*qy))*sz;
+
+    covATex[i*4]=r00*r00+r01*r01+r02*r02; covATex[i*4+1]=r00*r10+r01*r11+r02*r12; covATex[i*4+2]=r00*r20+r01*r21+r02*r22;
+    covATex[i*4+3]=Math.max(0, Math.min(1, 0.5 + SH_C0 * fv[o+idc0]));
+    covBTex[i*4]=r10*r10+r11*r11+r12*r12; covBTex[i*4+1]=r10*r20+r11*r21+r12*r22; covBTex[i*4+2]=r20*r20+r21*r21+r22*r22;
+    covBTex[i*4+3]=Math.max(0, Math.min(1, 0.5 + SH_C0 * fv[o+idc1]));
+    colBTex[i]=Math.max(0, Math.min(1, 0.5 + SH_C0 * fv[o+idc2]));
+  }
+  uploadTexF32(texPos, posTex, texW, texH, false);
+  uploadTexF32(texCovA, covATex, texW, texH, false);
+  uploadTexF32(texCovB, covBTex, texW, texH, false);
+  uploadTexF32(texColB, colBTex, texW, texH, true);
+  splat = { count, texW, texH, posArr, order: new Uint32Array(count), depths: new Int32Array(count), counts: new Uint32Array(65536), lastDir: [99,99,99] };
+  document.getElementById('status').textContent = `${(count/1000).toFixed(1)}k gs (${(buf.byteLength/1e6).toFixed(1)} MB) · Drag orbit · Scroll zoom`;
+}
+
+function getViewMatrix() {
+  const az = cam.az * Math.PI / 180, el = Math.max(-88, Math.min(88, cam.el)) * Math.PI / 180;
+  const cx = cam.tx + cam.dist * Math.cos(el) * Math.sin(az);
+  const cy = cam.ty - cam.dist * Math.sin(el);
+  const cz = cam.tz - cam.dist * Math.cos(el) * Math.cos(az);
+  let zx = cam.tx-cx, zy = cam.ty-cy, zz = cam.tz-cz;
+  const zn = Math.hypot(zx, zy, zz) || 1; zx/=zn; zy/=zn; zz/=zn;
+  let xx = zz, xy = 0, xz = -zx;
+  let xn = Math.hypot(xx, xy, xz);
+  if (xn < 1e-5) { xx=1; xy=0; xz=0; xn=1; }
+  xx/=xn; xy/=xn; xz/=xn;
+  const yx = zy*xz-zz*xy, yy = zz*xx-zx*xz, yz = zx*xy-zy*xx;
+  return new Float32Array([
+    xx, yx, zx, 0,
+    xy, yy, zy, 0,
+    xz, yz, zz, 0,
+    -(xx*cx+xy*cy+xz*cz), -(yx*cx+yy*cy+yz*cz), -(zx*cx+zy*cy+zz*cz), 1,
+  ]);
+}
+
+function sortSplats(view) {
+  const n = splat.count, p = splat.posArr;
+  const v2=view[2], v6=view[6], v10=view[10], v14=view[14], d0=splat.lastDir;
+  if (Math.abs(v2-d0[0]) + Math.abs(v6-d0[1]) + Math.abs(v10-d0[2]) < 0.002) return;
+  splat.lastDir = [v2, v6, v10];
+  let minD = 1e9, maxD = -1e9;
+  const depths = splat.depths;
+  for (let i = 0; i < n; i++) {
+    const di = ((p[i*3]*v2 + p[i*3+1]*v6 + p[i*3+2]*v10 + v14) * 4096) | 0;
+    depths[i] = di; if (di < minD) minD = di; if (di > maxD) maxD = di;
+  }
+  const counts = splat.counts; counts.fill(0);
+  const inv = 65535 / Math.max(1, maxD - minD);
+  for (let i = 0; i < n; i++) {
+    const b = 65535 - (((depths[i]-minD)*inv) | 0);
+    counts[b<0?0:b>65535?65535:b]++;
+  }
+  let sum = 0;
+  for (let i = 0; i < 65536; i++) { const c = counts[i]; counts[i] = sum; sum += c; }
+  const order = splat.order;
+  for (let i = 0; i < n; i++) {
+    const b = 65535 - (((depths[i]-minD)*inv) | 0);
+    order[counts[b<0?0:b>65535?65535:b]++] = i;
+  }
+  gl.bindBuffer(gl.ARRAY_BUFFER, idxBuf);
+  gl.bufferData(gl.ARRAY_BUFFER, order, gl.DYNAMIC_DRAW);
+}
+
+function render() {
+  requestAnimationFrame(render);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(1, Math.floor(canvas.clientWidth * dpr));
+  const h = Math.max(1, Math.floor(canvas.clientHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) { canvas.width = w; canvas.height = h; }
+  gl.viewport(0, 0, w, h);
+  const bg = BGS[bgIdx];
+  gl.clearColor(bg[0], bg[1], bg[2], 1.0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!splat) return;
+  if (spinning) cam.az = (cam.az + 0.5) % 360;
+  const view = getViewMatrix();
+  sortSplats(view);
+  const fy = (h * 0.5) / Math.tan(cam.fov * Math.PI / 360), fx = fy, near = 0.05, far = 100.0;
+  const proj = new Float32Array([2*fx/w,0,0,0, 0,2*fy/h,0,0, 0,0,(far+near)/(far-near),1, 0,0,-2*far*near/(far-near),0]);
+  gl.enable(gl.BLEND);
+  gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+  gl.disable(gl.DEPTH_TEST);
+  gl.useProgram(prog);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texPos); gl.uniform1i(loc.uTexPos, 0);
+  gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texCovA); gl.uniform1i(loc.uTexCovA, 1);
+  gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, texCovB); gl.uniform1i(loc.uTexCovB, 2);
+  gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, texColB); gl.uniform1i(loc.uTexColB, 3);
+  gl.uniform1i(loc.uTexW, splat.texW);
+  gl.uniformMatrix4fv(loc.uView, false, view);
+  gl.uniformMatrix4fv(loc.uProj, false, proj);
+  gl.uniform2f(loc.uFocal, fx, fy);
+  gl.uniform2f(loc.uViewport, w, h);
+  gl.bindVertexArray(vao);
+  gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, splat.count);
+}
+
+let drag = null;
+canvas.addEventListener('pointerdown', e => {
+  e.stopPropagation();
+  canvas.setPointerCapture(e.pointerId);
+  drag = { id: e.pointerId, x: e.clientX, y: e.clientY, pan: e.button === 2 || e.shiftKey };
+});
+canvas.addEventListener('pointermove', e => {
+  if (!drag || drag.id !== e.pointerId) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.x = e.clientX; drag.y = e.clientY;
+  if (drag.pan) {
+    const sc = cam.dist * 0.0015, az = cam.az * Math.PI / 180;
+    cam.tx -= dx * sc * Math.cos(az); cam.tz -= dx * sc * Math.sin(az); cam.ty -= dy * sc;
+  } else {
+    cam.az = (cam.az - dx * 0.45) % 360;
+    cam.el = Math.max(-85, Math.min(88, cam.el + dy * 0.45));
+  }
+});
+canvas.addEventListener('pointerup', () => drag = null);
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+canvas.addEventListener('wheel', e => {
+  e.preventDefault(); e.stopPropagation();
+  cam.dist = Math.max(0.35, Math.min(4.0, cam.dist * Math.exp(e.deltaY * 0.001)));
+}, { passive: false });
+
+window.addEventListener('message', ev => {
+  if (ev.data && ev.data.type === 'loadPly' && ev.data.file) loadPly(ev.data.file);
+});
+
+if (currentFile) {
+  loadPly(currentFile);
+} else if (!isEmbed) {
+  fetch('/h3splat/list').then(r => r.json()).then(list => {
+    const sel = document.getElementById('sel');
+    if (list.length) {
+      sel.style.display = 'inline-block';
+      list.forEach(p => { const o = document.createElement('option'); o.value = p; o.textContent = p; sel.appendChild(o); });
+      sel.onchange = () => loadPly(sel.value);
+      loadPly(list[0]);
+    }
+  });
+}
+requestAnimationFrame(render);
+</script>
+</body>
+</html>

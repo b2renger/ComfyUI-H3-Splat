@@ -1,0 +1,73 @@
+{
+  "last_node_id": 2,
+  "last_link_id": 0,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "Note",
+      "pos": [
+        120,
+        60
+      ],
+      "size": [
+        560,
+        145
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "HOW TO PREVIEW A SPLAT",
+      "properties": {},
+      "widgets_values": [
+        "STANDALONE INTERACTIVE 3D SPLAT VIEWER\n--------------------------------------\n1. Click Queue once (or pick any .ply from the dropdown inside the viewer)\n   to inspect any existing Gaussian Splat in 3D.\n2. Left-drag: orbit | Right-drag: pan | Scroll: zoom.\n3. Use the preset buttons (Front / High 45 / Overhead / Low -42) or\n   change 'upright_ply_path' to any path under ComfyUI/output/."
+      ],
+      "color": "#432",
+      "bgcolor": "#653"
+    },
+    {
+      "id": 2,
+      "type": "H3PreviewGaussianSplat",
+      "pos": [
+        120,
+        235
+      ],
+      "size": [
+        560,
+        620
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "ply_path",
+          "type": "STRING",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3PreviewGaussianSplat"
+      },
+      "widgets_values": [
+        "h3splat/fullsphere_example/v_polished/splat_upright.ply"
+      ],
+      "title": "Interactive 3D Splat Viewer (Queue to Preview)"
+    }
+  ],
+  "links": [],
+  "groups": [],
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.45,
+      "offset": [
+        0,
+        0
+      ]
+    }
+  },
+  "version": 0.4
+}

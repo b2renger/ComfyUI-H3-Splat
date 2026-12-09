@@ -3,3 +3,4 @@ setuptools
 huggingface_hub
 rich
 packaging
+scipy

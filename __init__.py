@@ -1,10 +1,19 @@
-"""ComfyUI-H3-Splat: turn H3 orbit takes into a Gaussian splat, inside ComfyUI.
+"""ComfyUI-H3-Splat v2: Full-sphere H3 Gaussian Splat nodes inside ComfyUI.
 
-Train Gaussian Splat joins the saved orbit takes + person mattes (VHS Video Combine outputs), solves the cameras with VGGT-1B and
-trains a 3DGS splat with gsplat (pose refinement on). Everything it needs lives in this folder and is put on the PATH of the
-training process only: lib/ (gsplat, vggt, jaxtyping, wadler_lindig), scripts/, weights/VGGT-1B (downloaded from
-facebook/VGGT-1B on first use, CC-BY-NC 4.0), torch_ext/ (gsplat compiled once for this torch with nvcc, ~75 s on first use).
-Nothing is installed into ComfyUI's Python. Results: output/h3splat/<run>/; open splat.ply in any 3DGS viewer."""
+Major upgrades over v1:
+  - H3TrainGaussianSplat: supports up to 6 rings, neutral-padded VGGT v2 + Camera Coverage QC chart,
+    MCMC 3DGS (default) / 2DGS / AbsGrad Default, SH=1 + antialiased + alpha/scale/opacity reg + SOR,
+    saves poses_refined.json and exports upright SH=1 splat_upright.ply (+ ply_path output).
+  - H3SplatCameraGuides (NEW): renders depth-clay 3D camera guide videos (<Video 1>) and frame-0 layout
+    stills from a coarse splat so Ref2VA + AddGuide hits exact +45°, +75-85° overhead, and -42° floorless
+    underneath angles without muddy color leakage.
+  - H3SplatReferenceViews: uses poses_refined.json, outputs front/right/back/left, sharp face crop,
+    6-angle face grid, and 4-angle full-body sheet in one node.
+  - H3RenderSplatOrbit: reads saved poses_refined.json (fixes v1 pose mismatch), outputs exact 124-frame
+    H3-grid rings + waving (-15..+25°) close-up head/hands ring + optional floorless under-dome ring.
+  - H3FinetuneSplat: accepts external BiRefNet mattes (matte_1..6) so floaters are erased instead of
+    baked in, runs MCMC 3DGS with full SH=1 upright PLY export.
+"""
 import json, os, re, shutil, signal, subprocess, sys, sysconfig, threading, time
 
 import numpy as np
@@ -16,26 +25,22 @@ import comfy.utils
 import folder_paths
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-
-
-def _mp4(files, label):
-    """Pick the video from a VHS_FILENAMES value: (save_output, [first-frame png, video, (audio video)])."""
-    lst = files[1] if isinstance(files, (list, tuple)) and len(files) == 2 and isinstance(files[1], list) else files
-    vids = [f for f in lst if str(f).endswith(".mp4") and "-audio" not in os.path.basename(str(f))]
-    if not vids:
-        raise ValueError(f"{label}: no .mp4 in {lst}; connect the Filenames output of a Video Combine node (format video/h264-mp4)")
-    return vids[-1]
-
-
-OUT_SUB = "h3splat"                                   # results go to output/h3splat/<name>_<time>/
+OUT_SUB = "h3splat"
 WEIGHTS = os.path.join(HERE, "weights", "VGGT-1B", "model.safetensors")
 
 
+def _mp4(files, label):
+    lst = files[1] if isinstance(files, (list, tuple)) and len(files) == 2 and isinstance(files[1], list) else files
+    vids = [f for f in lst if str(f).endswith(".mp4") and "-audio" not in os.path.basename(str(f))]
+    if not vids:
+        raise ValueError(f"{label}: no .mp4 in {lst}; connect Video Combine (video/h264-mp4)")
+    return vids[-1]
+
+
 def _ensure_weights():
-    """VGGT-1B weights (facebook/VGGT-1B, CC-BY-NC 4.0, ~5 GB): downloaded into weights/VGGT-1B on first use."""
     if os.path.exists(WEIGHTS):
         return
-    print("[H3 Splat] first run: downloading VGGT-1B weights (facebook/VGGT-1B, ~5 GB, CC-BY-NC 4.0) ...", flush=True)
+    print("[H3 Splat] downloading VGGT-1B weights (facebook/VGGT-1B, ~5 GB, CC-BY-NC 4.0)...", flush=True)
     from huggingface_hub import hf_hub_download
     for f in ("model.safetensors", "config.json"):
         hf_hub_download("facebook/VGGT-1B", f, local_dir=os.path.dirname(WEIGHTS))
@@ -54,26 +59,20 @@ def _find_cuda():
 
 
 def _py_bins():
-    """Where pip puts tools like ninja for ComfyUI's Python: next to the interpreter, and Scripts/ on Windows."""
     d = os.path.dirname(sys.executable)
     return [d, os.path.join(d, "Scripts")] if os.name == "nt" else [d]
 
 
 def _check_build_tools():
-    """gsplat's CUDA code is compiled once on first use: that needs nvcc (CUDA toolkit, same major version as torch) and ninja."""
     if any(f.endswith((".so", ".pyd")) for _, _, fs in os.walk(os.path.join(HERE, "torch_ext")) for f in fs):
-        return                                            # already compiled for this machine
+        return
     missing = []
     if _find_cuda() is None:
-        missing.append(f"the CUDA toolkit (nvcc) for CUDA {torch.version.cuda}: install it and set CUDA_HOME")
+        missing.append(f"CUDA toolkit (nvcc) for CUDA {torch.version.cuda}")
     if not any(shutil.which("ninja", path=d) for d in [None, *_py_bins()]):
-        missing.append("ninja: pip install ninja (in ComfyUI's Python)")
+        missing.append("ninja: pip install ninja")
     if not os.path.exists(os.path.join(sysconfig.get_paths()["include"], "Python.h")):
-        missing.append("Python's C headers (Python.h): on Linux install python3-dev; ComfyUI portable's python_embeded has none, "
-                       "copy the include/ and libs/ folders of the same Python version into it")
-    if os.name == "nt" and shutil.which("cl") is None:
-        missing.append("the MSVC compiler (cl.exe): install Visual Studio Build Tools (C++ workload) and start ComfyUI from the "
-                       "'x64 Native Tools Command Prompt'")
+        missing.append("Python C headers (python3-dev)")
     if missing:
         raise RuntimeError("H3 Splat compiles gsplat once on first use and needs:\n- " + "\n- ".join(missing))
 
@@ -84,17 +83,21 @@ def _env():
     if cuda:
         env["CUDA_HOME"] = cuda
     maj, mnr = torch.cuda.get_device_capability()
-    env.update(PYTHONPATH=os.path.join(HERE, "lib") + os.pathsep + os.path.join(HERE, "scripts"),
-               PATH=os.pathsep.join(p for p in (os.path.join(cuda, "bin") if cuda else "", *_py_bins(), env.get("PATH", "")) if p),
-               TORCH_CUDA_ARCH_LIST=f"{maj}.{mnr}", TORCH_EXTENSIONS_DIR=os.path.join(HERE, "torch_ext"),
-               TMPDIR=os.path.join(HERE, "tmp"), SPLAT_WEIGHTS=WEIGHTS,
-               MAX_JOBS=str(max(1, (os.cpu_count() or 4) - 2)), PYTHONUNBUFFERED="1")
+    env.update(
+        PYTHONPATH=os.path.join(HERE, "lib") + os.pathsep + os.path.join(HERE, "scripts"),
+        PATH=os.pathsep.join(p for p in (os.path.join(cuda, "bin") if cuda else "", *_py_bins(), env.get("PATH", "")) if p),
+        TORCH_CUDA_ARCH_LIST=f"{maj}.{mnr}",
+        TORCH_EXTENSIONS_DIR=os.path.join(HERE, "torch_ext"),
+        TMPDIR=os.path.join(HERE, "tmp"),
+        SPLAT_WEIGHTS=WEIGHTS,
+        MAX_JOBS=str(max(1, (os.cpu_count() or 4) - 2)),
+        PYTHONUNBUFFERED="1",
+    )
     os.makedirs(env["TMPDIR"], exist_ok=True)
     return env
 
 
 def _kill_tree(p):
-    """Stop a stage and everything it started (ninja/nvcc while compiling): its process group on Linux/macOS, taskkill /T on Windows."""
     if os.name == "nt":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)], capture_output=True)
     else:
@@ -103,14 +106,14 @@ def _kill_tree(p):
 
 
 class _Run:
-    """One stage as its own process group: streams its output, maps its progress onto the node's bar, stops on Cancel."""
-
     def __init__(self, pbar):
         self.pbar, self.shown, self.log = pbar, 0, []
 
     def step(self, cmd, span, env, cwd, parse=None, extra_env=None):
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=cwd, env={**env, **(extra_env or {})},
-                             start_new_session=True)
+        p = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            cwd=cwd, env={**env, **(extra_env or {})}, start_new_session=True,
+        )
         frac = [0.0]
 
         def read():
@@ -123,7 +126,9 @@ class _Run:
                 f = parse(line) if parse else None
                 if f is not None:
                     frac[0] = f
-        t = threading.Thread(target=read, daemon=True); t.start()
+
+        t = threading.Thread(target=read, daemon=True)
+        t.start()
         while p.poll() is None:
             if mm.processing_interrupted():
                 _kill_tree(p)
@@ -132,13 +137,47 @@ class _Run:
             time.sleep(0.5)
         t.join(5)
         if p.returncode:
-            raise RuntimeError(f"{os.path.basename(cmd[1] if len(cmd) > 1 else cmd[0])} failed:\n" + "\n".join(self.log[-6:]))
+            raise RuntimeError(f"{os.path.basename(cmd[1] if len(cmd) > 1 else cmd[0])} failed:\n" + "\n".join(self.log[-8:]))
         self._bar(span[1])
 
     def _bar(self, f):
         v = int(1000 * f)
         if v > self.shown:
-            self.pbar.update(v - self.shown); self.shown = v
+            self.pbar.update(v - self.shown)
+            self.shown = v
+
+
+def _probe_wh_n(video):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0", video],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip().split(",")
+    return int(out[0]), int(out[1]), int(out[2])
+
+
+def _img_tensor(path):
+    return torch.from_numpy(np.asarray(Image.open(path).convert("RGB")).astype(np.float32) / 255.0)[None]
+
+
+def _video_tensor(path, w=None, h=None):
+    W0, H0, _ = _probe_wh_n(path)
+    tw, th = (w or W0), (h or H0)
+    vf = f"scale={tw}:{th}:flags=lanczos" if (tw, th) != (W0, H0) else "null"
+    raw = subprocess.run(
+        ["ffmpeg", "-v", "error", "-i", path, "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        capture_output=True, check=True,
+    ).stdout
+    a = np.frombuffer(raw, np.uint8).reshape(-1, th, tw, 3)
+    t = torch.empty(a.shape, dtype=torch.float32)
+    for i in range(0, len(a), 32):
+        t[i:i + 32] = torch.from_numpy(a[i:i + 32].astype(np.float32) / 255.0)
+    return t
+
+
+def _poses_file(run_dir, splat="v_pose"):
+    p_ref = os.path.join(run_dir, splat, "poses_refined.json")
+    return p_ref if os.path.exists(p_ref) else os.path.join(run_dir, "data", "poses.json")
 
 
 class H3TrainGaussianSplat:
@@ -146,216 +185,265 @@ class H3TrainGaussianSplat:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "take_1": ("VHS_FILENAMES", {"tooltip": "Filenames from the Video Combine that saved the first orbit take (eye-level 360)."}),
-                "matte_1": ("VHS_FILENAMES", {"tooltip": "Filenames from the Video Combine that saved its person matte (white = person)."}),
-                "name": ("STRING", {"default": "splat", "tooltip": "Run name; a time stamp is added. Output: output/h3splat/<name>_<time>/"}),
-                "steps": ("INT", {"default": 30000, "min": 1000, "max": 100000, "step": 1000, "tooltip": "Training steps (30k ~7 min for two 1 MP takes)."}),
+                "take_1": ("VHS_FILENAMES", {"tooltip": "First orbit take (eye-level 360)."}),
+                "matte_1": ("VHS_FILENAMES", {"tooltip": "Clean foreground matte for take_1 (BiRefNet recommended)."}),
+                "name": ("STRING", {"default": "splat"}),
+                "strategy": (["mcmc", "2dgs", "default"], {"default": "mcmc", "tooltip": "mcmc = sharpest & cleanest bounded gaussian budget; 2dgs = ultra-compact smooth surfels."}),
+                "steps": ("INT", {"default": 30000, "min": 2000, "max": 80000, "step": 1000, "tooltip": "Use 6000 for a 60s coarse Take-1 proxy, 30000 for full multi-ring training."}),
+                "sh_degree": ("INT", {"default": 1, "min": 0, "max": 3, "tooltip": "SH=1 prevents mottled view-dependent blotches from inconsistent AI video views."}),
+                "cap_max": ("INT", {"default": 450000, "min": 50000, "max": 1200000, "step": 25000, "tooltip": "Max gaussian budget for MCMC strategy."}),
             },
             "optional": {
-                "take_2": ("VHS_FILENAMES", {"tooltip": "Second take, e.g. the over-the-top orbit: adds the views from above."}),
-                "matte_2": ("VHS_FILENAMES",),
-                "grow_grad2d": ("FLOAT", {"default": 0.0002, "min": 0.00002, "max": 0.002, "step": 0.00001,
-                                          "tooltip": "Densify threshold: lower = more gaussians and finer detail, slower (0.0001 for 2 MP+ takes)."}),
+                "take_2": ("VHS_FILENAMES",), "matte_2": ("VHS_FILENAMES",),
+                "take_3": ("VHS_FILENAMES",), "matte_3": ("VHS_FILENAMES",),
+                "take_4": ("VHS_FILENAMES",), "matte_4": ("VHS_FILENAMES",),
+                "take_5": ("VHS_FILENAMES",), "matte_5": ("VHS_FILENAMES",),
+                "take_6": ("VHS_FILENAMES",), "matte_6": ("VHS_FILENAMES",),
+                "alpha_weight": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01}),
+                "vggt_max_frames": ("INT", {"default": 170, "min": 40, "max": 220, "step": 5, "tooltip": "Auto-selects frame stride so VGGT fits cleanly inside 24-32 GB VRAM."}),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
-    RETURN_NAMES = ("views", "splat_info", "run_dir")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("views", "coverage_qc", "splat_info", "run_dir", "upright_ply_path")
     FUNCTION = "train"
     OUTPUT_NODE = True
     CATEGORY = "H3/splat"
-    DESCRIPTION = ("Trains a Gaussian splat from H3 orbit takes: VGGT-1B cameras + gsplat with pose refinement. Frees ComfyUI's VRAM first "
-                   "(VGGT needs ~22 GB for two takes). Writes splat.ply (standard 3DGS) and preview renders to output/h3splat/.")
 
-    def train(self, take_1, matte_1, name, steps, take_2=None, matte_2=None, grow_grad2d=0.0002):
+    def train(self, take_1, matte_1, name, strategy, steps, sh_degree, cap_max,
+              take_2=None, matte_2=None, take_3=None, matte_3=None,
+              take_4=None, matte_4=None, take_5=None, matte_5=None,
+              take_6=None, matte_6=None, alpha_weight=0.15, vggt_max_frames=170):
         takes = [(_mp4(take_1, "take_1"), _mp4(matte_1, "matte_1"))]
-        if take_2 is not None:
-            if matte_2 is None:
-                raise ValueError("take_2 needs matte_2")
-            takes.append((_mp4(take_2, "take_2"), _mp4(matte_2, "matte_2")))
+        for i, (t, m) in enumerate(((take_2, matte_2), (take_3, matte_3), (take_4, matte_4), (take_5, matte_5), (take_6, matte_6)), 2):
+            if t is not None:
+                if m is None:
+                    raise ValueError(f"take_{i} needs matte_{i}")
+                takes.append((_mp4(t, f"take_{i}"), _mp4(m, f"matte_{i}")))
         name = (re.sub(r"[^A-Za-z0-9_-]+", "_", name)[:60] or "splat") + time.strftime("_%m%d_%H%M%S")
         sub = f"{OUT_SUB}/{name}"
         _check_build_tools(); _ensure_weights()
-        out = os.path.join(folder_paths.get_output_directory(), sub); os.makedirs(out)
+        out = os.path.join(folder_paths.get_output_directory(), sub)
+        os.makedirs(out, exist_ok=True)
         mm.unload_all_models(); mm.soft_empty_cache(True)
         env, py, sc = _env(), sys.executable, os.path.join(HERE, "scripts")
         run = _Run(comfy.utils.ProgressBar(1000))
         t0 = time.time()
 
-        # 1. join the takes (and their mattes) into one clip: one camera solve for all of them
-        W, H = map(int, subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0",
-                                        takes[0][0]], capture_output=True, text=True).stdout.strip().split(","))
+        W, H, _ = _probe_wh_n(takes[0][0])
+        take_lens = [_probe_wh_n(t[0])[2] for t in takes]
+        total_f = sum(take_lens)
+        step_v = max(1, (total_f + vggt_max_frames - 1) // vggt_max_frames)
+
         for k, idx in (("take", 0), ("matte", 1)):
-            args, f = [], ""
+            args, flt = [], ""
             for i, t in enumerate(takes):
-                args += ["-i", t[idx]]; f += f"[{i}:v]scale={W}:{H}:flags={'bicubic' if idx == 0 else 'neighbor'},setsar=1[v{i}];"
-            f += "".join(f"[v{i}]" for i in range(len(takes))) + f"concat=n={len(takes)}:v=1:a=0"
-            run.step(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", f, "-an", "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p",
-                      os.path.join(out, k + ".mp4")], (0, 0.02), env, out)
-        # 2. cameras (first run also compiles gsplat in the next step, ~75 s)
-        run.step([py, os.path.join(sc, "vggt_colmap.py"), "take.mp4", "data", "matte.mp4"], (0.02, 0.10), env, out)
-        # 3. train
+                args += ["-i", t[idx]]
+                flt += f"[{i}:v]scale={W}:{H}:flags={'lanczos' if idx == 0 else 'bilinear'},setsar=1,setpts=N/24/TB[v{i}];"
+            flt += "".join(f"[v{i}]" for i in range(len(takes))) + f"concat=n={len(takes)}:v=1:a=0"
+            run.step(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", flt, "-an",
+                      "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p" if idx == 0 else "gray",
+                      os.path.join(out, k + ".mp4")], (0, 0.03), env, out)
+
+        run.step(
+            [py, os.path.join(sc, "vggt_prep_v2.py"), "take.mp4", "data", "matte.mp4"],
+            (0.03, 0.12), env, out,
+            extra_env={"STEP": str(step_v), "CONF": "55", "TAKE_LENS": ",".join(map(str, take_lens))},
+        )
         stepre = re.compile(r"^step\s+(\d+)")
-        run.step([py, os.path.join(sc, "train_gsplat.py"), "data", "v_pose"], (0.10, 0.95), env, out,
-                 parse=lambda l: (int(stepre.match(l).group(1)) + 1) / steps if stepre.match(l) else None,
-                 extra_env={"POSEOPT": "1", "STEPS": str(steps), "GROW": str(grow_grad2d)})
-        # 4. previews from matched heights
-        run.step([py, os.path.join(sc, "ring_views.py"), "views", "splat=v_pose/splat.ply:data"], (0.95, 1.0), env, out, extra_env={"NV": "36"})
-        for d in ("images", "masks"):  # training frames: rebuilt from take.mp4 if ever needed, Splat View only needs poses.json
+        run.step(
+            [py, os.path.join(sc, "train_gsplat_v2.py"), "data", "v_pose"],
+            (0.12, 0.98), env, out,
+            parse=lambda l: (int(stepre.match(l).group(1)) + 1) / steps if stepre.match(l) else None,
+            extra_env={
+                "STRAT": strategy, "STEPS": str(steps), "SH": str(sh_degree),
+                "CAP_MAX": str(cap_max), "POSEOPT": "1", "ALPHA_W": str(alpha_weight),
+            },
+        )
+        for d in ("images", "masks"):
             shutil.rmtree(os.path.join(out, "data", d), ignore_errors=True)
 
         m = json.load(open(os.path.join(out, "v_pose", "metrics.json")))
-        img = Image.open(os.path.join(out, "views_top.png")).convert("RGB")
-        views = torch.from_numpy(np.asarray(img).astype(np.float32) / 255.0)[None]
-        info = (f"splat: output/{sub}/v_pose/splat.ply ({m['gaussians']} gaussians, trained {m['train_s']} s, total {time.time() - t0:.0f} s)\n"
-                f"previews: views.mp4 (eye level, 35 and 65 deg rings), views_top.png, v_pose/path.mp4 (take | splat)\n"
-                f"open v_pose/splat.ply in any 3D Gaussian splat viewer")
-        print("[H3 Splat] " + info.replace("\n", " | "), flush=True)
-        return {"ui": {"images": [{"filename": "views_top.png", "subfolder": sub, "type": "output"}], "text": [info]}, "result": (views, info, out)}
+        views_p = os.path.join(out, "v_pose", "views_grid.png")
+        qc_p = os.path.join(out, "data", "camera_coverage.png")
+        up_ply = os.path.join(out, "v_pose", "splat_upright.ply")
+        info = (
+            f"splat ({strategy}, SH={sh_degree}): output/{sub}/v_pose/splat_upright.ply "
+            f"({m['gaussians']} gs, held {m['held_psnr']:.2f} dB, trained {m['train_s']}s, total {time.time()-t0:.0f}s)\n"
+            f"takes: {len(takes)} rings ({take_lens}), VGGT stride {step_v}"
+        )
+        run._bar(1.0)
+        return {
+            "ui": {"images": [{"filename": "views_grid.png", "subfolder": f"{sub}/v_pose", "type": "output"}], "text": [info]},
+            "result": (_img_tensor(views_p), _img_tensor(qc_p), info, out, up_ply),
+        }
 
 
-# ---------------- refine stage: reference views, splat orbit render, fine-tune ----------------
+class H3SplatCameraGuides:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "run_dir": ("STRING", {"forceInput": True}),
+                "splat": ("STRING", {"default": "v_pose"}),
+                "length": ("INT", {"default": 124, "min": 39, "max": 362, "step": 17}),
+                "guide_mode": (["depth_clay", "rgb"], {"default": "depth_clay", "tooltip": "depth_clay eliminates muddy color leakage from unseen regions while locking exact 3D camera geometry."}),
+                "high_elevation": ("FLOAT", {"default": 45.0, "min": 15.0, "max": 70.0, "step": 1.0}),
+                "overhead_peak": ("FLOAT", {"default": 84.0, "min": 65.0, "max": 88.0, "step": 1.0}),
+                "low_elevation": ("FLOAT", {"default": -42.0, "min": -65.0, "max": -10.0, "step": 1.0, "tooltip": "-42 for floorless void under-dome; -22 for studio floor."}),
+            }
+        }
 
-def _frames(path, idxs, gray=False, size=None):
-    """Read frames idxs (sorted or not) of a video as uint8 arrays (optionally scaled to size=(w, h))."""
-    W, H = map(int, subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
-                                   capture_output=True, text=True).stdout.strip().split(","))
-    w, h = size or (W, H)
-    sel = "+".join(f"eq(n\\,{i})" for i in sorted(set(idxs)))
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", f"select='{sel}',scale={w}:{h}", "-vsync", "0", "-f", "rawvideo",
-                          "-pix_fmt", "gray" if gray else "rgb24", "-"], capture_output=True).stdout
-    arr = np.frombuffer(raw, np.uint8).reshape(-1, h, w) if gray else np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3)
-    got = dict(zip(sorted(set(idxs)), arr))
-    return [got[i] for i in idxs]
+    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE", "IMAGE")
+    RETURN_NAMES = ("high_guide", "high_f0", "overhead_guide", "overhead_f0", "low_guide", "low_f0")
+    FUNCTION = "render_guides"
+    CATEGORY = "H3/splat"
 
-
-def _video_tensor(path, w, h):
-    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", f"scale={w}:{h}:flags=lanczos", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
-                         capture_output=True).stdout
-    a = np.frombuffer(raw, np.uint8).reshape(-1, h, w, 3)
-    t = torch.empty(a.shape, dtype=torch.float32)
-    for i in range(0, len(a), 32):  # chunked: no second full-size float copy
-        t[i:i + 32] = torch.from_numpy(a[i:i + 32].astype(np.float32) / 255.0)
-    return t
-
-
-def _ring_azimuths(run_dir, ring_last):
-    """(frame index, azimuth deg) of the eye-level ring's key cameras, 0 = the opening view, from the VGGT poses."""
-    P = json.load(open(os.path.join(run_dir, "data", "poses.json")))
-    fr = np.array([int(f.split("_")[1][:4]) for f in P["frames"]])
-    E, C, c0 = np.array(P["extrinsics_w2c"]), np.array(P["centers"]), np.array(P["subject_centre"])
-    ring = fr <= ring_last
-    _, _, vt = np.linalg.svd(C[ring] - C[ring].mean(0))
-    up = vt[2]
-    if up @ (-E[ring, 1, :3].mean(0)) < 0: up = -up
-    v0 = C[ring][0] - c0; x0 = v0 - (v0 @ up) * up; x0 /= np.linalg.norm(x0); y0 = np.cross(up, x0)
-    d = C[ring] - c0
-    return fr[ring], np.degrees(np.arctan2(d @ y0, d @ x0)) % 360
-
-
-def _nearest(fr, az, target):
-    return int(fr[np.argmin(np.abs((az - target + 180) % 360 - 180))])
-
-
-def _head_box(mask, frac):
-    """Square box round the head from a person mask: top of the mask, side = frac x person height, centred on the mask in that band."""
-    ys, xs = np.nonzero(mask > 127)
-    if len(ys) == 0:
-        h, w = mask.shape; s = min(h, w) // 3; return (w - s) // 2, 0, s
-    top, ph = ys.min(), ys.max() - ys.min()
-    s = int(frac * ph)
-    band = ys < top + s
-    cx = int(np.median(xs[band]))
-    y0 = max(0, int(top - 0.03 * ph))
-    return cx - s // 2, y0, s
-
-
-def _crop(img, box, out):
-    """Square crop (x, y, side); parts outside the picture become backdrop grey."""
-    x, y, s = box
-    c = Image.new("RGB", (s, s), (150, 150, 150)); c.paste(Image.fromarray(img), (-x, -y))
-    return c.resize((out, out), Image.LANCZOS)
-
-
-def _t(im):
-    return torch.from_numpy(np.asarray(im.convert("RGB")).astype(np.float32) / 255.0)[None]
+    def render_guides(self, run_dir, splat, length, guide_mode, high_elevation, overhead_peak, low_elevation):
+        mm.unload_all_models(); mm.soft_empty_cache(True)
+        gdir = os.path.join(run_dir, f"guides_{splat}")
+        os.makedirs(gdir, exist_ok=True)
+        run = _Run(comfy.utils.ProgressBar(1000))
+        run.step(
+            [sys.executable, os.path.join(HERE, "scripts", "camera_guides.py"),
+             os.path.join(run_dir, splat, "splat.ply"), _poses_file(run_dir, splat), gdir],
+            (0, 0.8), _env(), run_dir,
+            extra_env={
+                "NF": str(length), "MODE": guide_mode, "HIGH_EL": str(high_elevation),
+                "OVER_HI": str(overhead_peak), "LOW_EL": str(low_elevation),
+            },
+        )
+        out = (
+            _video_tensor(os.path.join(gdir, "guide_high.mp4")),
+            _img_tensor(os.path.join(gdir, "f0_high.png")),
+            _video_tensor(os.path.join(gdir, "guide_overhead.mp4")),
+            _img_tensor(os.path.join(gdir, "f0_overhead.png")),
+            _video_tensor(os.path.join(gdir, "guide_low.mp4")),
+            _img_tensor(os.path.join(gdir, "f0_low.png")),
+        )
+        run._bar(1.0)
+        return out
 
 
 class H3SplatReferenceViews:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "run_dir": ("STRING", {"forceInput": True, "tooltip": "run_dir from Train Gaussian Splat."}),
-            "picture": ("IMAGE", {"tooltip": "The clean picture (background removed): its face crop is the sharpest face reference."}),
-            "ring_length": ("INT", {"default": 243, "min": 17, "max": 2000, "tooltip": "Frames of the first (eye-level) take."}),
-            "head_size": ("FLOAT", {"default": 0.27, "min": 0.1, "max": 0.6, "step": 0.01, "tooltip": "Head crop side as a share of the person's height."}),
-        }}
+        return {
+            "required": {
+                "run_dir": ("STRING", {"forceInput": True}),
+                "picture": ("IMAGE", {"tooltip": "Clean opening still (background removed): sharpest front/face reference."}),
+                "head_size": ("FLOAT", {"default": 0.34, "min": 0.15, "max": 0.6, "step": 0.01}),
+            }
+        }
 
     RETURN_TYPES = ("IMAGE",) * 7
-    RETURN_NAMES = ("side", "back", "other_side", "face_front", "profile_a", "profile_b", "face_grid")
+    RETURN_NAMES = ("front", "right", "back", "left", "face_front", "face_grid", "body_sheet")
     FUNCTION = "views"
     CATEGORY = "H3/splat"
-    DESCRIPTION = ("Picks reference views from the eye-level take by camera angle (VGGT poses): full-body side/back/other side, head crops "
-                   "for both profiles, a 6-angle face grid, and the front face cropped from the clean picture. For the character sheet "
-                   "and the video refine.")
 
-    def views(self, run_dir, picture, ring_length, head_size):
-        fr, az = _ring_azimuths(run_dir, ring_length - 1)
-        pick = {k: _nearest(fr, az, a) for k, a in (("side", 90), ("back", 180), ("other", 270), ("q1", 45), ("q2", 315), ("front", 0))}
+    def views(self, run_dir, picture, head_size):
+        P = json.load(open(_poses_file(run_dir, "v_pose")))
+        fr = np.array([int(f.split("_")[1].split(".")[0]) for f in P["frames"]])
+        E = np.array(P["extrinsics_w2c"], np.float64)
+        C = np.array(P["centers"], np.float64)
+        c0 = np.array(P["subject_centre"], np.float64)
+        r0_end = (P["take_lengths"][0] - 1) if P.get("take_lengths") else 242
+        ring = fr <= r0_end
+        up = (-E[ring, 1, :3]).mean(0); up /= np.linalg.norm(up)
+        v0 = C[ring][0] - c0; x0 = v0 - (v0 @ up) * up; x0 /= np.linalg.norm(x0); y0 = np.cross(up, x0)
+        az = np.degrees(np.arctan2((C[ring] - c0) @ y0, (C[ring] - c0) @ x0)) % 360
+        near = lambda t: int(fr[ring][np.argmin(np.abs((az - t + 180) % 360 - 180))])
+        pick = {k: near(a) for k, a in (("front", 0), ("q1", 315), ("right", 270), ("back", 180), ("left", 90), ("q2", 45))}
+
         take, matte = os.path.join(run_dir, "take.mp4"), os.path.join(run_dir, "matte.mp4")
-        idx = list(pick.values())
-        imgs, msks = dict(zip(idx, _frames(take, idx))), dict(zip(idx, _frames(matte, idx, gray=True)))
-        full = {k: _t(Image.fromarray(imgs[pick[k]])) for k in ("side", "back", "other")}
-        head = {k: _crop(imgs[pick[k]], _head_box(msks[pick[k]], head_size), 640) for k in pick}
-        # front face from the clean picture: the take's opening frame shares its framing
+        W, H, _ = _probe_wh_n(take)
+        uniq = sorted(set(pick.values()))
+        sel = "+".join(f"eq(n\\,{i})" for i in uniq)
+        raw_c = subprocess.run(["ffmpeg", "-v", "error", "-i", take, "-vf", f"select='{sel}'", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        raw_m = subprocess.run(["ffmpeg", "-v", "error", "-i", matte, "-vf", f"select='{sel}'", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+        imgs = dict(zip(uniq, np.frombuffer(raw_c, np.uint8).reshape(-1, H, W, 3)))
+        msks = dict(zip(uniq, np.frombuffer(raw_m, np.uint8).reshape(-1, H, W)))
+
+        def crop_head(im, mk, out_sz):
+            ys, xs = np.nonzero(mk > 127)
+            if len(ys) == 0:
+                s = min(im.shape[:2]) // 2; x0_, y0_ = (im.shape[1] - s) // 2, 0
+            else:
+                top, ph = int(ys.min()), int(ys.max() - ys.min())
+                s = int(head_size * ph)
+                band = ys < top + s
+                x0_, y0_ = int(np.median(xs[band])) - s // 2, max(0, int(top - 0.04 * ph))
+            c = Image.new("RGB", (s, s), (150, 150, 150))
+            c.paste(Image.fromarray(im), (-x0_, -y0_))
+            return c.resize((out_sz, out_sz), Image.LANCZOS)
+
         pic = (picture[0].cpu().numpy() * 255).astype(np.uint8)
-        m0 = msks[pick["front"]]; x, y, s = _head_box(m0, head_size)
-        sx, sy = pic.shape[1] / m0.shape[1], pic.shape[0] / m0.shape[0]
-        face = _crop(pic, (int(x * sx), int(y * sy), int(s * sx)), 768)
+        m0 = msks[pick["front"]]
+        ys0, xs0 = np.nonzero(m0 > 127)
+        if len(ys0):
+            sx, sy = pic.shape[1] / W, pic.shape[0] / H
+            s0 = int(head_size * (ys0.max() - ys0.min()) * sy)
+            cx0 = int(np.median(xs0[ys0 < ys0.min() + head_size * (ys0.max() - ys0.min())]) * sx)
+            y0_ = max(0, int((ys0.min() - 0.04 * (ys0.max() - ys0.min())) * sy))
+            face_im = Image.new("RGB", (s0, s0), (150, 150, 150)); face_im.paste(Image.fromarray(pic), (-(cx0 - s0 // 2), -y0_))
+            face_im = face_im.resize((768, 768), Image.LANCZOS)
+        else:
+            face_im = Image.fromarray(pic).resize((768, 768), Image.LANCZOS)
+
         grid = Image.new("RGB", (1260, 840), (150, 150, 150))
-        for n, k in enumerate(("front", "q1", "side", "back", "other", "q2")):
-            grid.paste(head[k].resize((420, 420), Image.LANCZOS), ((n % 3) * 420, (n // 3) * 420))
-        print(f"[H3 Splat] reference views: " + ", ".join(f"{k} f{v}" for k, v in pick.items()), flush=True)
-        return (full["side"], full["back"], full["other"], _t(face), _t(head["side"]), _t(head["other"]), _t(grid))
+        for n_i, k in enumerate(("front", "q1", "right", "back", "left", "q2")):
+            grid.paste(crop_head(imgs[pick[k]], msks[pick[k]], 420), ((n_i % 3) * 420, (n_i // 3) * 420))
 
+        sheet = Image.new("RGB", (1536, 576), (150, 150, 150))
+        for n_i, im_p in enumerate((Image.fromarray(pic), Image.fromarray(imgs[pick["right"]]), Image.fromarray(imgs[pick["back"]]), Image.fromarray(imgs[pick["left"]]))):
+            sheet.paste(im_p.resize((384, 576), Image.LANCZOS), (n_i * 384, 0))
 
-def _refine_dir(run_dir, splat):
-    """Where the orbit renders of a splat (and the fine-tune data built on them) live."""
-    return os.path.join(run_dir, "refine" if splat == "v_pose" else "refine_" + splat)
+        to_t = lambda im: torch.from_numpy(np.asarray(im.convert("RGB")).astype(np.float32) / 255.0)[None]
+        return (
+            to_t(Image.fromarray(pic)),
+            to_t(Image.fromarray(imgs[pick["right"]])),
+            to_t(Image.fromarray(imgs[pick["back"]])),
+            to_t(Image.fromarray(imgs[pick["left"]])),
+            to_t(face_im),
+            to_t(grid),
+            to_t(sheet),
+        )
 
 
 class H3RenderSplatOrbit:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "run_dir": ("STRING", {"forceInput": True}),
-            "width": ("INT", {"default": 768, "min": 64, "max": 4096, "step": 32, "tooltip": "Output size: the takes' pass-1 size, for Relay Hires."}),
-            "height": ("INT", {"default": 1376, "min": 64, "max": 4096, "step": 32}),
-            "ring_length": ("INT", {"default": 243, "min": 17, "max": 2000}),
-        }, "optional": {
-            "splat": ("STRING", {"default": "v_pose", "tooltip": "Which splat of the run to render: v_pose (the trained one) or a "
-                                 "fine-tune's output name (v_refined, v_round2...) for another refine round."}),
-            "head_ring": ("BOOLEAN", {"default": False, "tooltip": "Also render a close orbit round the head (ring_3): head and shoulders "
-                          "fill the frame, so the refine can draw the face at full detail."}),
-        }}
+        return {
+            "required": {
+                "run_dir": ("STRING", {"forceInput": True}),
+                "splat": ("STRING", {"default": "v_pose"}),
+                "width": ("INT", {"default": 768, "min": 64, "max": 4096, "step": 32}),
+                "height": ("INT", {"default": 1152, "min": 64, "max": 4096, "step": 32}),
+                "ring_length": ("INT", {"default": 124, "min": 39, "max": 362, "step": 17}),
+            },
+            "optional": {
+                "waving_head_ring": ("BOOLEAN", {"default": True, "tooltip": "Adds a close-up head/hands orbit oscillating -15°..+25° so face, chin, and upper details sharpen from all angles."}),
+            },
+        }
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "IMAGE")
-    RETURN_NAMES = ("ring_1", "ring_2", "ring_3")
+    RETURN_TYPES = ("IMAGE",) * 6
+    RETURN_NAMES = ("ring_1", "ring_2", "ring_3", "ring_4", "ring_5", "ring_6")
     FUNCTION = "render"
     CATEGORY = "H3/splat"
-    DESCRIPTION = ("Renders the trained splat along the takes' own cameras (VGGT key cameras, in-betweens interpolated per ring) at the "
-                   "dataset size, saves them + their alpha to <run>/refine/ (refine_<splat>/ for another splat), returns them at width x height "
-                   "for a video refine pass.")
 
-    def render(self, run_dir, width, height, ring_length, splat="v_pose", head_ring=False):
+    def render(self, run_dir, splat, width, height, ring_length, waving_head_ring=True):
         mm.unload_all_models(); mm.soft_empty_cache(True)
-        rd = _refine_dir(run_dir, splat); os.makedirs(rd, exist_ok=True)
+        rd = os.path.join(run_dir, "refine" if splat == "v_pose" else f"refine_{splat}")
+        os.makedirs(rd, exist_ok=True)
         run = _Run(comfy.utils.ProgressBar(1000))
-        run.step([sys.executable, os.path.join(HERE, "scripts", "render_path.py"), os.path.join(run_dir, splat, "splat.ply"),
-                  os.path.join(run_dir, "data"), rd, str(ring_length)], (0, 0.8), _env(), run_dir,
-                 extra_env={"HEAD": "1" if head_ring else "0"})
-        rings = [_video_tensor(os.path.join(rd, f"ring{i}.mp4"), width, height) if os.path.exists(os.path.join(rd, f"ring{i}.mp4")) else None
-                 for i in (1, 2, 3)]
+        run.step(
+            [sys.executable, os.path.join(HERE, "scripts", "render_polish_rings.py"),
+             os.path.join(run_dir, splat, "splat.ply"), _poses_file(run_dir, splat), rd],
+            (0, 0.8), _env(), run_dir,
+            extra_env={"NF_RING": str(ring_length), "HEAD_WAVE": "1" if waving_head_ring else "0"},
+        )
+        n = sum(1 for i in range(1, 7) if os.path.exists(os.path.join(rd, f"ring{i}.mp4")))
+        rings = [_video_tensor(os.path.join(rd, f"ring{i}.mp4"), width, height) if i <= n else None for i in range(1, 7)]
         run._bar(1.0)
         return tuple(r if r is not None else rings[0][:1] for r in rings)
 
@@ -363,81 +451,182 @@ class H3RenderSplatOrbit:
 class H3FinetuneSplat:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {
-            "run_dir": ("STRING", {"forceInput": True}),
-            "refined_1": ("VHS_FILENAMES", {"tooltip": "Video Combine filenames of the refined ring 1 (same frames as Render Splat Orbit's ring_1)."}),
-            "steps": ("INT", {"default": 10000, "min": 1000, "max": 60000, "step": 1000}),
-        }, "optional": {
-            "refined_2": ("VHS_FILENAMES",),
-            "refined_3": ("VHS_FILENAMES", {"tooltip": "The refined head ring (Render Splat Orbit with head_ring on)."}),
-            "all_frames": ("BOOLEAN", {"default": False, "tooltip": "Train on every refined frame with its exact render camera "
-                           "(3x the views of the key frames only)."}),
-            "init": ("STRING", {"default": "v_pose", "tooltip": "The splat to start from (the one Render Splat Orbit rendered)."}),
-            "out": ("STRING", {"default": "v_refined", "tooltip": "Output folder name in the run; use a new name per refine round."}),
-            "grow": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.001, "step": 0.00001, "tooltip": "0 = keep the gaussians, only adjust them. "
-                     ">0 = also densify at this threshold (0.0001: more, smaller gaussians for thin lines and eyes), no opacity reset."}),
-        }}
+        return {
+            "required": {
+                "run_dir": ("STRING", {"forceInput": True}),
+                "refined_1": ("VHS_FILENAMES",),
+                "matte_1": ("VHS_FILENAMES", {"tooltip": "BiRefNet re-matte of refined_1 (erases floaters & ghost cloth instead of baking splat alpha)."}),
+                "steps": ("INT", {"default": 30000, "min": 5000, "max": 60000, "step": 1000}),
+                "cap_max": ("INT", {"default": 650000, "min": 100000, "max": 1200000, "step": 25000}),
+                "init": ("STRING", {"default": "v_pose"}),
+                "out": ("STRING", {"default": "v_polished"}),
+            },
+            "optional": {
+                "refined_2": ("VHS_FILENAMES",), "matte_2": ("VHS_FILENAMES",),
+                "refined_3": ("VHS_FILENAMES",), "matte_3": ("VHS_FILENAMES",),
+                "refined_4": ("VHS_FILENAMES",), "matte_4": ("VHS_FILENAMES",),
+                "refined_5": ("VHS_FILENAMES",), "matte_5": ("VHS_FILENAMES",),
+                "refined_6": ("VHS_FILENAMES",), "matte_6": ("VHS_FILENAMES",),
+                "sh_degree": ("INT", {"default": 1, "min": 0, "max": 3}),
+                "pose_refine": ("BOOLEAN", {"default": False, "tooltip": "Enable gentle pose_lr=5e-5 when folding in a newly generated extra ring."}),
+            },
+        }
 
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING")
-    RETURN_NAMES = ("views", "splat_info", "run_dir")
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "STRING")
+    RETURN_NAMES = ("views", "splat_info", "run_dir", "upright_ply_path")
     FUNCTION = "finetune"
     OUTPUT_NODE = True
     CATEGORY = "H3/splat"
-    DESCRIPTION = ("Fine-tunes a splat of the run on refined renders of its own orbit (cameras fixed; densify only with grow > 0): the refined "
-                   "rings become the take, the splat's own alpha the matte. Writes <run>/<out>/splat.ply and before/after previews. "
-                   "Chain rounds: run_dir -> the next Render Splat Orbit with splat = this out.")
 
-    def finetune(self, run_dir, refined_1, steps, refined_2=None, refined_3=None, all_frames=False, init="v_pose", out="v_refined", grow=0.0):
-        refs = [_mp4(r, f"refined_{i + 1}") for i, r in enumerate((refined_1, refined_2, refined_3)) if r is not None]
-        rd = _refine_dir(run_dir, init)
-        P = json.load(open(os.path.join(run_dir, "data", "poses.json")))
+    def finetune(self, run_dir, refined_1, matte_1, steps, cap_max, init, out,
+                 refined_2=None, matte_2=None, refined_3=None, matte_3=None,
+                 refined_4=None, matte_4=None, refined_5=None, matte_5=None,
+                 refined_6=None, matte_6=None, sh_degree=1, pose_refine=False):
+        pairs = [(_mp4(refined_1, "refined_1"), _mp4(matte_1, "matte_1"))]
+        for i, (r, m) in enumerate(((refined_2, matte_2), (refined_3, matte_3), (refined_4, matte_4), (refined_5, matte_5), (refined_6, matte_6)), 2):
+            if r is not None:
+                if m is None:
+                    raise ValueError(f"refined_{i} needs matte_{i}")
+                pairs.append((_mp4(r, f"refined_{i}"), _mp4(m, f"matte_{i}")))
+        rd = os.path.join(run_dir, "refine" if init == "v_pose" else f"refine_{init}")
+        pfile = _poses_file(run_dir, init)
+        P = json.load(open(pfile))
         W, H = P["W"], P["H"]
         mm.unload_all_models(); mm.soft_empty_cache(True)
         env, py, sc = _env(), sys.executable, os.path.join(HERE, "scripts")
         run = _Run(comfy.utils.ProgressBar(1000))
         t0 = time.time()
+
         os.makedirs(os.path.join(rd, "data"), exist_ok=True)
-        shutil.copy2(os.path.join(run_dir, "data", "poses.json"), os.path.join(rd, "data", "poses.json"))
+        shutil.copy2(pfile, os.path.join(rd, "data", "poses_refined.json"))
+        shutil.copy2(pfile, os.path.join(rd, "data", "poses.json"))
         shutil.copytree(os.path.join(run_dir, "data", "sparse"), os.path.join(rd, "data", "sparse"), dirs_exist_ok=True)
-        cams = os.path.join(rd, "data", "cams_w2c.npy")
-        if os.path.exists(cams): os.remove(cams)
-        all_frames = all_frames or len(refs) > 2   # the head ring has no VGGT key frames: it trains on all frames
-        if all_frames:   # exact per-frame render cameras, rings in order; keep the ones of the rings refined here
-            C = np.load(os.path.join(rd, "cams_w2c.npy"))
-            nr = sum(1 for i in range(1, 10) if os.path.exists(os.path.join(rd, f"ring{i}.mp4")))
-            np.save(cams, C[:len(C) // nr * len(refs)])
-        for k, srcs, flags, pix in (("take", refs, "lanczos", "yuv444p"),
-                                    ("matte", [os.path.join(rd, f"ring{i + 1}_a.mp4") for i in range(len(refs))], "bilinear", "gray")):
-            args, f = [], ""
-            for i, v in enumerate(srcs):
-                args += ["-i", v]; f += f"[{i}:v]scale={W}:{H}:flags={flags},setsar=1,fps=24[v{i}];"
-            f += "".join(f"[v{i}]" for i in range(len(srcs))) + f"concat=n={len(srcs)}:v=1:a=0"
-            run.step(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", f, "-an", "-c:v", "libx264", "-crf", "8", "-pix_fmt", pix,
-                      os.path.join(rd, k + ".mp4")], (0, 0.03), env, rd)
+        cams_all = np.load(os.path.join(rd, "cams_w2c.npy"))
+        per_ring = len(cams_all) // max(1, sum(1 for i in range(1, 10) if os.path.exists(os.path.join(rd, f"ring{i}.mp4"))))
+        np.save(os.path.join(rd, "data", "cams_w2c.npy"), cams_all[:per_ring * len(pairs)])
+
+        for k, idx, flg, pix in (("take", 0, "lanczos", "yuv444p"), ("matte", 1, "bilinear", "gray")):
+            args, flt = [], ""
+            for i, p in enumerate(pairs):
+                args += ["-i", p[idx]]
+                flt += f"[{i}:v]scale={W}:{H}:flags={flg},setsar=1,setpts=N/24/TB[v{i}];"
+            flt += "".join(f"[v{i}]" for i in range(len(pairs))) + f"concat=n={len(pairs)}:v=1:a=0"
+            run.step(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", flt, "-an",
+                      "-c:v", "libx264", "-crf", "8", "-pix_fmt", pix, os.path.join(rd, k + ".mp4")], (0, 0.04), env, rd)
+
         stepre = re.compile(r"^step\s+(\d+)")
-        fe = {"INIT_PLY": os.path.join(run_dir, init, "splat.ply"), "STEPS": str(steps), "ALL": "1" if all_frames else "0"}
-        if grow > 0:
-            fe["FT_GROW"] = str(grow)
-        run.step([py, os.path.join(sc, "train_gsplat.py"), os.path.join(rd, "data"), out], (0.03, 0.93), env, run_dir,
-                 parse=lambda l: (int(stepre.match(l).group(1)) + 1) / steps if stepre.match(l) else None, extra_env=fe)
-        vname = "views_refined" if out == "v_refined" else "views_" + out
-        run.step([py, os.path.join(sc, "ring_views.py"), vname, f"before={init}/splat.ply:data", f"after={out}/splat.ply:{rd}/data"],
-                 (0.93, 1.0), env, run_dir, extra_env={"NV": "36"})
-        sub = os.path.relpath(run_dir, folder_paths.get_output_directory())
-        img = Image.open(os.path.join(run_dir, vname + "_top.png")).convert("RGB")
+        run.step(
+            [py, os.path.join(sc, "train_gsplat_v2.py"), os.path.join(rd, "data"), out],
+            (0.04, 0.98), env, run_dir,
+            parse=lambda l: (int(stepre.match(l).group(1)) + 1) / steps if stepre.match(l) else None,
+            extra_env={
+                "STRAT": "mcmc", "STEPS": str(steps), "SH": str(sh_degree), "ALL": "1",
+                "POSEOPT": "1" if pose_refine else "0", "POSE_LR": "5e-5", "POSE_START": "1000",
+                "CAP_MAX": str(cap_max), "FT_GROW": "1", "INIT_LR_MULT": "0.35",
+                "ALPHA_W": "0.20", "OPAC_REG": "0.01", "SCALE_REG": "0.01", "SH_REG": "0.002",
+                "INIT_PLY": os.path.join(run_dir, init, "splat.ply"),
+            },
+        )
         m = json.load(open(os.path.join(run_dir, out, "metrics.json")))
-        info = (f"refined splat: output/{sub}/{out}/splat.ply from {init} (fine-tuned {steps} steps{f', densify {grow}' if grow > 0 else ''}, "
-                f"{m['gaussians']} gaussians, held-out PSNR {m['held_psnr']:.2f}, {time.time() - t0:.0f} s)\n"
-                f"previews: {vname}.mp4 (before | after), {vname}_top.png\n"
-                f"open {out}/splat.ply in any 3D Gaussian splat viewer")
-        print("[H3 Splat] " + info.replace("\n", " | "), flush=True)
-        return {"ui": {"images": [{"filename": vname + "_top.png", "subfolder": sub, "type": "output"}], "text": [info]},
-                "result": (_t(img), info, run_dir)}
+        views_p = os.path.join(run_dir, out, "views_grid.png")
+        up_ply = os.path.join(run_dir, out, "splat_upright.ply")
+        sub = os.path.relpath(run_dir, folder_paths.get_output_directory())
+        info = f"polished splat: output/{sub}/{out}/splat_upright.ply ({m['gaussians']} gs, held {m['held_psnr']:.2f} dB, {time.time()-t0:.0f}s)"
+        run._bar(1.0)
+        return {
+            "ui": {"images": [{"filename": "views_grid.png", "subfolder": f"{sub}/{out}", "type": "output"}], "text": [info]},
+            "result": (_img_tensor(views_p), info, run_dir, up_ply),
+        }
 
 
-NODE_CLASS_MAPPINGS = {"H3TrainGaussianSplat": H3TrainGaussianSplat, "H3SplatReferenceViews": H3SplatReferenceViews,
-                       "H3RenderSplatOrbit": H3RenderSplatOrbit, "H3FinetuneSplat": H3FinetuneSplat}
-NODE_DISPLAY_NAME_MAPPINGS = {"H3TrainGaussianSplat": "Train Gaussian Splat (H3 orbit takes)",
-                              "H3SplatReferenceViews": "Splat Reference Views (sheet + face refs from the takes)",
-                              "H3RenderSplatOrbit": "Render Splat Orbit (for a video refine)",
-                              "H3FinetuneSplat": "Fine-tune Splat (on the refined orbit)"}
+class H3PreviewGaussianSplat:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "upright_ply_path": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "tooltip": "Connect upright_ply_path from Train/Fine-tune Gaussian Splat, or paste any .ply path inside ComfyUI output/.",
+                }),
+            }
+        }
+
+    RETURN_TYPES = ("STRING",)
+    RETURN_NAMES = ("ply_path",)
+    FUNCTION = "preview"
+    OUTPUT_NODE = True
+    CATEGORY = "H3/splat"
+    DESCRIPTION = "Interactive WebGL2 3D Gaussian Splat viewer embedded directly inside the ComfyUI node (0 MB GPU VRAM; drag to orbit, scroll to zoom, popout fullscreen)."
+
+    def preview(self, upright_ply_path):
+        out_root = os.path.realpath(folder_paths.get_output_directory())
+        p = (upright_ply_path or "").strip()
+        if not p:
+            raise ValueError("upright_ply_path is empty")
+        cand = p if os.path.isabs(p) else os.path.join(out_root, p)
+        real_p = os.path.realpath(cand)
+        if not (real_p == out_root or real_p.startswith(out_root + os.sep)) or not os.path.isfile(real_p):
+            raise FileNotFoundError(f"PLY not found inside ComfyUI output directory: {p}")
+        rel = os.path.relpath(real_p, out_root).replace("\\", "/")
+        return {"ui": {"ply_file": [rel]}, "result": (real_p,)}
+
+
+# ---------------- Built-in WebGL2 3D Viewer Routes (on ComfyUI's own port, 0 MB server VRAM) ----------------
+WEB_DIRECTORY = "./web"
+
+try:
+    from aiohttp import web
+    from server import PromptServer
+
+    @PromptServer.instance.routes.get("/h3splat/viewer")
+    async def _h3splat_viewer(request):
+        return web.FileResponse(os.path.join(HERE, "web", "viewer.html"))
+
+    @PromptServer.instance.routes.get("/h3splat/list")
+    async def _h3splat_list(request):
+        out_root = os.path.realpath(folder_paths.get_output_directory())
+        found = []
+        for sub in ("h3splat", os.path.join("gemini", "splat")):
+            base = os.path.join(out_root, sub)
+            if not os.path.isdir(base):
+                continue
+            for root, _, files in os.walk(base):
+                for fn in ("splat_upright.ply", "splat.ply"):
+                    if fn in files:
+                        fp = os.path.join(root, fn)
+                        found.append((os.path.getmtime(fp), os.path.relpath(fp, out_root).replace("\\", "/")))
+        found.sort(reverse=True)
+        return web.json_response([rel for _, rel in found[:50]])
+
+    @PromptServer.instance.routes.get("/h3splat/ply")
+    async def _h3splat_ply(request):
+        req_f = request.query.get("file", "").strip()
+        if not req_f:
+            return web.Response(status=400, text="missing file param")
+        out_root = os.path.realpath(folder_paths.get_output_directory())
+        cand = req_f if os.path.isabs(req_f) else os.path.join(out_root, req_f)
+        real_p = os.path.realpath(cand)
+        if not (real_p == out_root or real_p.startswith(out_root + os.sep)) or not real_p.endswith(".ply") or not os.path.isfile(real_p):
+            return web.Response(status=404, text="PLY not found")
+        return web.FileResponse(real_p, headers={"Content-Type": "application/octet-stream", "Cache-Control": "no-cache"})
+except Exception as _e:
+    print(f"[H3 Splat] viewer routes skipped: {_e}", flush=True)
+
+
+NODE_CLASS_MAPPINGS = {
+    "H3TrainGaussianSplat": H3TrainGaussianSplat,
+    "H3SplatCameraGuides": H3SplatCameraGuides,
+    "H3SplatReferenceViews": H3SplatReferenceViews,
+    "H3RenderSplatOrbit": H3RenderSplatOrbit,
+    "H3FinetuneSplat": H3FinetuneSplat,
+    "H3PreviewGaussianSplat": H3PreviewGaussianSplat,
+}
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3TrainGaussianSplat": "Train Gaussian Splat v2 (MCMC/2DGS + Camera QC)",
+    "H3SplatCameraGuides": "Splat 3D Camera Guides (Depth-Clay + Target F0)",
+    "H3SplatReferenceViews": "Splat Reference Views (4-Angle + Face Grid + Sheet)",
+    "H3RenderSplatOrbit": "Render Splat Orbit v2 (Refined Poses + Waving Head)",
+    "H3FinetuneSplat": "Fine-tune Splat v2 (MCMC + BiRefNet Mattes)",
+    "H3PreviewGaussianSplat": "Preview Gaussian Splat 3D (Interactive)",
+}
