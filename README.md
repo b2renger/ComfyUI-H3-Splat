@@ -9,7 +9,7 @@ Turn a single image into a **full-sphere 3D Gaussian Splat (-45° underneath to 
   - A 60-second coarse proxy from the eye-level take feeds **Depth-Clay 3D camera guides** (`render_mode="ED"`) into `H3SplatCameraGuides` + frame `0` / `-1` target-angle anchors (`MiniMaxH3AddGuide`), eliminating front-view eye-level drift and muddy color bleed from unseen undersides.
   - Built-in **Camera Coverage QC chart** verifies elevation & 360° sweep across all rings.
 - **Cleaner mattes & sharper splats:**
-  - Swapped SAM3 for **`BiRefNet-general`** (`ComfyUI-RMBG`), preserving fine lace, fishnets, hair, and shiny/metallic fabrics without cutout holes.
+  - Swapped SAM3 for **ComfyUI core `LoadBackgroundRemovalModel` + `RemoveBackground`** (`BiRefNet-general.safetensors` in `models/background_removal/`), preserving fine lace, fishnets, hair, and shiny/metallic fabrics without cutout holes — with zero third-party matting custom nodes.
   - Fixed VGGT portrait border padding (neutral mid-grey `150` instead of white `255`) and saved `poses_refined.json` so Stage 2 reuses exact refined cameras.
   - Default trainer upgraded to **MCMC 3DGS + `SH=1` + antialiasing + scale/opacity regularization + SOR pruning**, eliminating view-dependent skin blotches and capping gaussian bloat (~370k base / ~530k polished, ~55 MB upright `.ply`).
   - Stage 2 **5-ring 2 MP `H3RelayHires` consistency polish** adds a **waving close-up head/upper-body ring (-15°..+25°)** and re-mattes every redrawn ring with BiRefNet to erase floaters instead of baking splat alpha.
@@ -46,7 +46,8 @@ The example workflows also use:
 - [ComfyUI-H3-RelayHires](https://github.com/tazmannner/ComfyUI-H3-RelayHires)
 - [ComfyUI-H3-FastDerope](https://github.com/tazmannner/ComfyUI-H3-FastDerope)
 - [ComfyUI-VideoHelperSuite](https://github.com/Kosinkadink/ComfyUI-VideoHelperSuite)
-- [ComfyUI-RMBG](https://github.com/1038lab/ComfyUI-RMBG) (for `BiRefNetRMBG`)
+
+Background removal uses ComfyUI's built-in core `LoadBackgroundRemovalModel` + `RemoveBackground` nodes (`BiRefNet-general.safetensors` in `ComfyUI/models/background_removal/`, no extra matting custom node required).
 
 See [huggingface.co/tazmannner/H3-Image-to-Splat](https://huggingface.co/tazmannner/H3-Image-to-Splat) for the full model download table and setup guide.
 
