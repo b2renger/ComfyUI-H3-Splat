@@ -53,10 +53,12 @@ See [huggingface.co/tazmannner/H3-Image-to-Splat](https://huggingface.co/tazmann
 
 ### System Requirements
 
+- **Latest ComfyUI core** (requires built-in `MiniMaxH3*`, `RelayVSRConditioning` / `VSRDecode`, `ModelAttentionBackend`, and `LoadBackgroundRemovalModel` / `RemoveBackground` nodes).
 - NVIDIA GPU with ~24–32 GB VRAM (tested on RTX 5090 32 GB, ~92 GB system RAM) and `ffmpeg` / `ffprobe` on PATH.
 - **CUDA toolkit (`nvcc`)** matching your PyTorch CUDA major version: gsplat's CUDA extension compiles once on first run (~75 s) into `torch_ext/`.
 - On first use, `H3TrainGaussianSplat` downloads **VGGT-1B** (~5 GB) from [facebook/VGGT-1B](https://huggingface.co/facebook/VGGT-1B) into `weights/VGGT-1B/`.
 - **Windows:** untested (requires Visual Studio Build Tools C++ workload + Python C headers; WSL2 recommended).
+- *(Legacy v1 workflows are preserved in git history at commit `b165790` / `v0.1.0`.)*
 
 ## Licenses
 
