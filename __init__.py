@@ -24,9 +24,29 @@ import comfy.model_management as mm
 import comfy.utils
 import folder_paths
 
+from . import h3_portable
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 OUT_SUB = "h3splat"
-WEIGHTS = os.path.join(HERE, "weights", "VGGT-1B", "model.safetensors")
+# b2renger fork: VGGT-1B is read from models/vggt/VGGT-1B/ (a `vggt` entry in extra_model_paths.yaml
+# works too), so the 5 GB weight sits with the other models instead of inside the pack.
+if "vggt" not in folder_paths.folder_names_and_paths:
+    folder_paths.add_model_folder_path("vggt", os.path.join(folder_paths.models_dir, "vggt"))
+WEIGHTS = h3_portable.vggt_weights(folder_paths.models_dir, HERE)
+RUNNER = os.path.join(HERE, "run_script.py")
+FFMPEG = h3_portable.FFMPEG
+
+
+def _script(name):
+    """Command that runs scripts/<name> through run_script.py (sys.path + ffmpeg without PATH)."""
+    return [sys.executable, RUNNER, os.path.join(HERE, "scripts", name)]
+
+
+def _prebuilt_gsplat():
+    """The fork ships gsplat's CUDA module prebuilt (lib/gsplat/csrc<EXT_SUFFIX>) for Windows,
+    Python 3.12, torch 2.8 + CUDA 12.8; when it matches this Python nothing is compiled."""
+    suffix = sysconfig.get_config_var("EXT_SUFFIX") or ""
+    return bool(suffix) and os.path.exists(os.path.join(HERE, "lib", "gsplat", "csrc" + suffix))
 
 
 def _mp4(files, label):
@@ -40,6 +60,7 @@ def _mp4(files, label):
 def _ensure_weights():
     if os.path.exists(WEIGHTS):
         return
+    os.makedirs(os.path.dirname(WEIGHTS), exist_ok=True)
     print("[H3 Splat] downloading VGGT-1B weights (facebook/VGGT-1B, ~5 GB, CC-BY-NC 4.0)...", flush=True)
     from huggingface_hub import hf_hub_download
     for f in ("model.safetensors", "config.json"):
@@ -64,6 +85,8 @@ def _py_bins():
 
 
 def _check_build_tools():
+    if _prebuilt_gsplat():
+        return
     if any(f.endswith((".so", ".pyd")) for _, _, fs in os.walk(os.path.join(HERE, "torch_ext")) for f in fs):
         return
     missing = []
@@ -137,7 +160,8 @@ class _Run:
             time.sleep(0.5)
         t.join(5)
         if p.returncode:
-            raise RuntimeError(f"{os.path.basename(cmd[1] if len(cmd) > 1 else cmd[0])} failed:\n" + "\n".join(self.log[-8:]))
+            what = next((c for c in cmd[1:] if str(c).endswith(".py") and c != RUNNER), cmd[0])
+            raise RuntimeError(f"{os.path.basename(str(what))} failed:\n" + "\n".join(self.log[-8:]))
         self._bar(span[1])
 
     def _bar(self, f):
@@ -148,12 +172,7 @@ class _Run:
 
 
 def _probe_wh_n(video):
-    out = subprocess.run(
-        ["ffprobe", "-v", "error", "-count_frames", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height,nb_read_frames", "-of", "csv=p=0", video],
-        capture_output=True, text=True, check=True,
-    ).stdout.strip().split(",")
-    return int(out[0]), int(out[1]), int(out[2])
+    return h3_portable.probe_wh_n(video)
 
 
 def _img_tensor(path):
@@ -165,7 +184,7 @@ def _video_tensor(path, w=None, h=None):
     tw, th = (w or W0), (h or H0)
     vf = f"scale={tw}:{th}:flags=lanczos" if (tw, th) != (W0, H0) else "null"
     raw = subprocess.run(
-        ["ffmpeg", "-v", "error", "-i", path, "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        [FFMPEG, "-v", "error", "-i", path, "-vf", vf, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         capture_output=True, check=True,
     ).stdout
     a = np.frombuffer(raw, np.uint8).reshape(-1, th, tw, 3)
@@ -173,6 +192,54 @@ def _video_tensor(path, w=None, h=None):
     for i in range(0, len(a), 32):
         t[i:i + 32] = torch.from_numpy(a[i:i + 32].astype(np.float32) / 255.0)
     return t
+
+
+def _ply_to_splat(path):
+    """Read a binary 3DGS .ply (the pack's own export) into ComfyUI's core SPLAT type, so the core
+    nodes can save it (.spz/.ply), render it or mesh it. None on a ComfyUI without SPLAT."""
+    try:
+        from comfy_api.latest import Types
+        Types.SPLAT
+    except Exception:
+        return None
+    data = open(path, "rb").read()
+    end = data.index(b"end_header") + len(b"end_header")
+    end += 2 if data[end:end + 2] == b"\r\n" else 1
+    head = data[:end].decode("ascii", "replace").splitlines()
+    if "format binary_little_endian 1.0" not in head:
+        raise ValueError(f"{path}: not a binary little-endian PLY")
+    n = next(int(l.split()[2]) for l in head if l.startswith("element vertex"))
+    names = [l.split()[2] for l in head if l.startswith("property float")]
+    if len(names) != sum(l.startswith("property") for l in head):
+        raise ValueError(f"{path}: only float properties are read")
+    a = np.frombuffer(data, np.float32, count=n * len(names), offset=end).reshape(n, len(names))
+    col = {k: a[:, i] for i, k in enumerate(names)}
+    stack = lambda ks: np.stack([col[k] for k in ks], 1)
+    xyz = stack(("x", "y", "z"))
+    scale = np.exp(stack(("scale_0", "scale_1", "scale_2")))
+    rot = stack(("rot_0", "rot_1", "rot_2", "rot_3"))
+    rot = rot / np.maximum(np.linalg.norm(rot, axis=1, keepdims=True), 1e-12)
+    opac = 1.0 / (1.0 + np.exp(-col["opacity"]))
+    dc = stack(("f_dc_0", "f_dc_1", "f_dc_2"))[:, None, :]
+    rest = sorted((k for k in names if k.startswith("f_rest_")), key=lambda k: int(k.split("_")[-1]))
+    if rest:  # channel-major (3, K-1) per gaussian, as 3DGS writes it
+        r = stack(rest).reshape(n, 3, len(rest) // 3).transpose(0, 2, 1)
+        dc = np.concatenate([dc, r], 1)
+    t = lambda x: torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))
+    return Types.SPLAT(t(xyz)[None], t(scale)[None], t(rot)[None], t(opac).reshape(1, -1, 1), t(dc)[None])
+
+
+def _remove_run_dirs(*dirs):
+    """Delete run folders, but only inside output/h3splat/ (never anything else)."""
+    root = os.path.realpath(os.path.join(folder_paths.get_output_directory(), OUT_SUB))
+    for d in dirs:
+        if not d:
+            continue
+        real = os.path.realpath(d)
+        if real.startswith(root + os.sep) and os.path.isdir(real):
+            shutil.rmtree(real, ignore_errors=True)
+        else:
+            print(f"[H3 Splat] not removed (outside output/{OUT_SUB}/ or missing): {d}", flush=True)
 
 
 def _poses_file(run_dir, splat="v_pose"):
@@ -201,11 +268,13 @@ class H3TrainGaussianSplat:
                 "take_6": ("VHS_FILENAMES",), "matte_6": ("VHS_FILENAMES",),
                 "alpha_weight": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01}),
                 "vggt_max_frames": ("INT", {"default": 170, "min": 40, "max": 220, "step": 5, "tooltip": "Auto-selects frame stride so VGGT fits cleanly inside 24-32 GB VRAM."}),
+                "keep_work_files": ("BOOLEAN", {"default": True, "tooltip": "Off: once the splat is read into the `splat` output, delete this run's folder in output/h3splat/ (and `also_remove`'s). Leave it on to polish the splat later (Workflow 2 reads run_dir); a node that still needs the folder must run before this one."}),
+                "also_remove": ("STRING", {"forceInput": True, "tooltip": "Another run_dir to delete with this one when keep_work_files is off (e.g. the coarse proxy's). Only folders inside output/h3splat/ are deleted."}),
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "IMAGE", "STRING", "STRING", "STRING")
-    RETURN_NAMES = ("views", "coverage_qc", "splat_info", "run_dir", "upright_ply_path")
+    RETURN_TYPES = ("IMAGE", "IMAGE", "STRING", "STRING", "STRING", "SPLAT")
+    RETURN_NAMES = ("views", "coverage_qc", "splat_info", "run_dir", "upright_ply_path", "splat")
     FUNCTION = "train"
     OUTPUT_NODE = True
     CATEGORY = "H3/splat"
@@ -213,7 +282,8 @@ class H3TrainGaussianSplat:
     def train(self, take_1, matte_1, name, strategy, steps, sh_degree, cap_max,
               take_2=None, matte_2=None, take_3=None, matte_3=None,
               take_4=None, matte_4=None, take_5=None, matte_5=None,
-              take_6=None, matte_6=None, alpha_weight=0.15, vggt_max_frames=170):
+              take_6=None, matte_6=None, alpha_weight=0.15, vggt_max_frames=170,
+              keep_work_files=True, also_remove=None):
         takes = [(_mp4(take_1, "take_1"), _mp4(matte_1, "matte_1"))]
         for i, (t, m) in enumerate(((take_2, matte_2), (take_3, matte_3), (take_4, matte_4), (take_5, matte_5), (take_6, matte_6)), 2):
             if t is not None:
@@ -241,18 +311,18 @@ class H3TrainGaussianSplat:
                 args += ["-i", t[idx]]
                 flt += f"[{i}:v]scale={W}:{H}:flags={'lanczos' if idx == 0 else 'bilinear'},setsar=1,setpts=N/24/TB[v{i}];"
             flt += "".join(f"[v{i}]" for i in range(len(takes))) + f"concat=n={len(takes)}:v=1:a=0"
-            run.step(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", flt, "-an",
+            run.step([FFMPEG, "-v", "error", "-y", *args, "-filter_complex", flt, "-an",
                       "-c:v", "libx264", "-crf", "8", "-pix_fmt", "yuv420p" if idx == 0 else "gray",
                       os.path.join(out, k + ".mp4")], (0, 0.03), env, out)
 
         run.step(
-            [py, os.path.join(sc, "vggt_prep_v2.py"), "take.mp4", "data", "matte.mp4"],
+            [*_script("vggt_prep_v2.py"), "take.mp4", "data", "matte.mp4"],
             (0.03, 0.12), env, out,
             extra_env={"STEP": str(step_v), "CONF": "55", "TAKE_LENS": ",".join(map(str, take_lens))},
         )
         stepre = re.compile(r"^step\s+(\d+)")
         run.step(
-            [py, os.path.join(sc, "train_gsplat_v2.py"), "data", "v_pose"],
+            [*_script("train_gsplat_v2.py"), "data", "v_pose"],
             (0.12, 0.98), env, out,
             parse=lambda l: (int(stepre.match(l).group(1)) + 1) / steps if stepre.match(l) else None,
             extra_env={
@@ -272,10 +342,15 @@ class H3TrainGaussianSplat:
             f"({m['gaussians']} gs, held {m['held_psnr']:.2f} dB, trained {m['train_s']}s, total {time.time()-t0:.0f}s)\n"
             f"takes: {len(takes)} rings ({take_lens}), VGGT stride {step_v}"
         )
+        views_t, qc_t, splat = _img_tensor(views_p), _img_tensor(qc_p), _ply_to_splat(up_ply)
         run._bar(1.0)
+        if not keep_work_files:
+            _remove_run_dirs(out, also_remove)
+            return {"ui": {"text": [info + "\nwork files removed (keep_work_files off)"]},
+                    "result": (views_t, qc_t, info, out, up_ply, splat)}
         return {
             "ui": {"images": [{"filename": "views_grid.png", "subfolder": f"{sub}/v_pose", "type": "output"}], "text": [info]},
-            "result": (_img_tensor(views_p), _img_tensor(qc_p), info, out, up_ply),
+            "result": (views_t, qc_t, info, out, up_ply, splat),
         }
 
 
@@ -305,7 +380,7 @@ class H3SplatCameraGuides:
         os.makedirs(gdir, exist_ok=True)
         run = _Run(comfy.utils.ProgressBar(1000))
         run.step(
-            [sys.executable, os.path.join(HERE, "scripts", "camera_guides.py"),
+            [*_script("camera_guides.py"),
              os.path.join(run_dir, splat, "splat.ply"), _poses_file(run_dir, splat), gdir],
             (0, 0.8), _env(), run_dir,
             extra_env={
@@ -359,8 +434,8 @@ class H3SplatReferenceViews:
         W, H, _ = _probe_wh_n(take)
         uniq = sorted(set(pick.values()))
         sel = "+".join(f"eq(n\\,{i})" for i in uniq)
-        raw_c = subprocess.run(["ffmpeg", "-v", "error", "-i", take, "-vf", f"select='{sel}'", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
-        raw_m = subprocess.run(["ffmpeg", "-v", "error", "-i", matte, "-vf", f"select='{sel}'", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
+        raw_c = subprocess.run([FFMPEG, "-v", "error", "-i", take, "-vf", f"select='{sel}'", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], capture_output=True, check=True).stdout
+        raw_m = subprocess.run([FFMPEG, "-v", "error", "-i", matte, "-vf", f"select='{sel}'", "-vsync", "0", "-f", "rawvideo", "-pix_fmt", "gray", "-"], capture_output=True, check=True).stdout
         imgs = dict(zip(uniq, np.frombuffer(raw_c, np.uint8).reshape(-1, H, W, 3)))
         msks = dict(zip(uniq, np.frombuffer(raw_m, np.uint8).reshape(-1, H, W)))
 
@@ -437,7 +512,7 @@ class H3RenderSplatOrbit:
         os.makedirs(rd, exist_ok=True)
         run = _Run(comfy.utils.ProgressBar(1000))
         run.step(
-            [sys.executable, os.path.join(HERE, "scripts", "render_polish_rings.py"),
+            [*_script("render_polish_rings.py"),
              os.path.join(run_dir, splat, "splat.ply"), _poses_file(run_dir, splat), rd],
             (0, 0.8), _env(), run_dir,
             extra_env={"NF_RING": str(ring_length), "HEAD_WAVE": "1" if waving_head_ring else "0"},
@@ -472,8 +547,8 @@ class H3FinetuneSplat:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "STRING")
-    RETURN_NAMES = ("views", "splat_info", "run_dir", "upright_ply_path")
+    RETURN_TYPES = ("IMAGE", "STRING", "STRING", "STRING", "SPLAT")
+    RETURN_NAMES = ("views", "splat_info", "run_dir", "upright_ply_path", "splat")
     FUNCTION = "finetune"
     OUTPUT_NODE = True
     CATEGORY = "H3/splat"
@@ -511,12 +586,12 @@ class H3FinetuneSplat:
                 args += ["-i", p[idx]]
                 flt += f"[{i}:v]scale={W}:{H}:flags={flg},setsar=1,setpts=N/24/TB[v{i}];"
             flt += "".join(f"[v{i}]" for i in range(len(pairs))) + f"concat=n={len(pairs)}:v=1:a=0"
-            run.step(["ffmpeg", "-v", "error", "-y", *args, "-filter_complex", flt, "-an",
+            run.step([FFMPEG, "-v", "error", "-y", *args, "-filter_complex", flt, "-an",
                       "-c:v", "libx264", "-crf", "8", "-pix_fmt", pix, os.path.join(rd, k + ".mp4")], (0, 0.04), env, rd)
 
         stepre = re.compile(r"^step\s+(\d+)")
         run.step(
-            [py, os.path.join(sc, "train_gsplat_v2.py"), os.path.join(rd, "data"), out],
+            [*_script("train_gsplat_v2.py"), os.path.join(rd, "data"), out],
             (0.04, 0.98), env, run_dir,
             parse=lambda l: (int(stepre.match(l).group(1)) + 1) / steps if stepre.match(l) else None,
             extra_env={
@@ -535,7 +610,7 @@ class H3FinetuneSplat:
         run._bar(1.0)
         return {
             "ui": {"images": [{"filename": "views_grid.png", "subfolder": f"{sub}/{out}", "type": "output"}], "text": [info]},
-            "result": (_img_tensor(views_p), info, run_dir, up_ply),
+            "result": (_img_tensor(views_p), info, run_dir, up_ply, _ply_to_splat(up_ply)),
         }
 
 
