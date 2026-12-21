@@ -1,13 +1,44 @@
-# ComfyUI-H3-Splat (v2)
+# ComfyUI-H3-Splat (v2) — portable fork
 
-> **This fork ([b2renger/ComfyUI-H3-Splat](https://github.com/b2renger/ComfyUI-H3-Splat)) runs the pack on a portable Windows ComfyUI** (`python_embeded`, nothing installed system-wide), unchanged on Linux. Upstream: [tazmannner/ComfyUI-H3-Splat](https://github.com/tazmannner/ComfyUI-H3-Splat).
->
-> - **No compiler needed:** gsplat's CUDA module ships prebuilt as `lib/gsplat/csrc.cp312-win_amd64.pyd` (Python 3.12, torch 2.8 + CUDA 12.8, GPUs sm_86 / sm_89 / sm_120 + PTX). gsplat imports it before trying to compile. Another Python or torch needs a rebuild: [tools/windows-gsplat/](tools/windows-gsplat/README.md).
-> - **Scripts run through `run_script.py`**, which puts `lib/` and `scripts/` on `sys.path` (the portable build's `python312._pth` ignores `PYTHONPATH`).
-> - **No `ffmpeg` / `ffprobe` on PATH needed:** `h3_portable.py` uses imageio-ffmpeg's executable and answers the two ffprobe questions with PyAV (both ship with ComfyUI). A real ffmpeg on PATH is still preferred.
-> - **VGGT-1B is read from `models/vggt/VGGT-1B/`** (or a `vggt` entry in `extra_model_paths.yaml`), and downloaded there when missing, instead of inside the pack. Upstream's `weights/VGGT-1B/` is still read if present.
-> - **`splat` output (core `SPLAT`)** on *Train* and *Fine-tune*, so ComfyUI's own nodes can save it (`SplatToFile3D` → `.spz` / `.ply`), render it (`RenderSplat`) or mesh it (`SplatToMesh`). Appended last, so upstream workflows keep their links.
-> - **`keep_work_files`** (Train, default on): off deletes the run's folder in `output/h3splat/` once the splat is read, with the folder linked to `also_remove` (e.g. the coarse proxy's). For one-shot pipelines that keep only the final files.
+> **This is a fork.** Upstream: [tazmannner/ComfyUI-H3-Splat](https://github.com/tazmannner/ComfyUI-H3-Splat), forked at `93058d1`. The fork exists for **one reason: portability**, and is meant to disappear (see [When to drop this fork](#when-to-drop-this-fork)). The pack's features are upstream's; everything below the next section is upstream's README.
+
+## Why this fork
+
+It runs the pack on a **portable ComfyUI**: the Windows portable build (`python_embeded`), kept on a removable drive that moves between machines and mounts under any drive letter. Such an install must work as found on a new machine:
+
+- **nothing to compile and nothing to install** on the machine (no CUDA toolkit, no Visual Studio, no system ffmpeg, no pip at run time);
+- **nothing written outside the ComfyUI folder** (no venv or cache in the user's profile or on C:);
+- **no absolute path** stored anywhere (the drive letter changes).
+
+Upstream ("Windows: untested") assumes a Linux-like setup instead: it compiles gsplat at first use, sets `PYTHONPATH`, calls `ffmpeg`/`ffprobe` from PATH and keeps VGGT inside the pack. Each change below answers one of those, and changes nothing on a machine where upstream already works (Linux, or Windows with the tools installed).
+
+## What changed, and why
+
+| Change | Why | Drop it when |
+|---|---|---|
+| **gsplat's CUDA module ships prebuilt**: `lib/gsplat/csrc.cp312-win_amd64.pyd` (47.5 MB), built from gsplat 1.5.3's unchanged sources by [tools/windows-gsplat/](tools/windows-gsplat/README.md) (the shipped file is that script's output). gsplat imports `gsplat.csrc` before it tries to compile, and `_check_build_tools()` skips its checks when the module matches the running Python. | Upstream compiles gsplat at first use with `nvcc` + Visual Studio, which no portable install has, and gsplat publishes no Windows wheel for Python 3.12 + torch 2.8. Built for compute capabilities 8.6, 8.9 and 12.0 + PTX (RTX 30, 40 and 50 series, Ampere included). | ComfyUI core can train a splat itself, or installs gsplat, or upstream ships a prebuilt Windows module. |
+| **`run_script.py`** runs every script of `scripts/` (same scripts, unchanged) with `lib/` and `scripts/` put on `sys.path`. | Upstream passes them `PYTHONPATH`, which the portable build ignores (its `python312._pth` pins `sys.path`), so `import gsplat` / `import vggt` failed. | Upstream stops relying on `PYTHONPATH`. |
+| **`h3_portable.py`**: `ffmpeg` is imageio-ffmpeg's executable and the two `ffprobe` questions (`width,height[,nb_read_frames]`) are answered by PyAV, in the node process and (through `run_script.py`) in the scripts. A real ffmpeg/ffprobe on PATH is still used first. | Upstream calls `ffmpeg` and `ffprobe` by name; a portable ComfyUI has neither on PATH, but ships imageio-ffmpeg and PyAV. | Upstream finds ffmpeg without PATH. |
+| **VGGT-1B is read from `models/vggt/VGGT-1B/`** (any `vggt` entry of `extra_model_paths.yaml` first) and downloaded there if missing; upstream's `weights/VGGT-1B/` is still read if a file is already there. | Upstream keeps the 5 GB weight inside the pack folder, where ComfyUI's model paths, shared model folders and model audits cannot see it. | Upstream reads VGGT from ComfyUI's models folder, or ComfyUI core loads VGGT. |
+| **A `splat` output (core `SPLAT`)** on *Train* and *Fine-tune*, appended last so upstream workflows keep their links. Read from the pack's own `splat_upright.ply`; checked equal to core `File3DToSplat` on the same file. | So ComfyUI's own nodes save the result (`SplatToFile3D` → `.spz` / `.ply`), render it (`RenderSplat`) or mesh it (`SplatToMesh`), instead of a path string to a file in a work folder. | Upstream outputs a core `SPLAT`. |
+| **`keep_work_files`** (Train, default on, as upstream) and **`also_remove`**: off deletes the run's folder in `output/h3splat/` once the splat is read, with the folder linked to `also_remove` (e.g. the coarse proxy's). Only folders inside `output/h3splat/` are ever deleted. | A one-shot pipeline (a ComfyQ card) keeps only its final files; otherwise each run leaves its orbit videos, camera data and two copies of the splat in `output/h3splat/` (61 MB for a short one-orbit test, more for four orbits). | Upstream cleans its run folders. |
+
+Not changed: the scripts, the vendored `lib/` sources, the node names, inputs and defaults (both new inputs are optional and off by default).
+
+## When to drop this fork
+
+As soon as ComfyUI (in a stable release) or upstream offers a clean, portable, official way to do what a change does, and it works on the portable build, we switch to it and drop the change; when every change is gone, the fork goes. [ComfyQ](https://github.com/b2renger/ComfyQ) checks this every night: `tools/maintenance/fork_watch.cjs` searches ComfyUI's installed release, ComfyUI master and this upstream for the signals listed in its `fork-watch.json` (core splat training, gsplat in ComfyUI's requirements, VGGT in core, upstream dropping `PYTHONPATH`, upstream finding ffmpeg, upstream reading `models/`, upstream outputting `SPLAT`), and lists the upstream commits not merged here.
+
+## Keeping in step with upstream
+
+```bash
+git remote add upstream https://github.com/tazmannner/ComfyUI-H3-Splat   # once
+git fetch upstream && git merge upstream/main
+```
+
+Our changes sit in their own files (`h3_portable.py`, `run_script.py`, `tools/windows-gsplat/`, the module in `lib/gsplat/`) plus small edits to `__init__.py`, so merges stay simple. After a merge that touches `lib/gsplat/cuda`, rebuild the module (and test it) before pushing.
+
+Licences: our changes are MIT like the pack. The prebuilt module is gsplat (Apache-2.0, `lib/gsplat/LICENSE`), compiled from its unchanged sources.
 
 Turn a single image into a **full-sphere 3D Gaussian Splat (-45° underneath to +83° overhead)** directly inside ComfyUI using MiniMax H3, BiRefNet matting, VGGT-1B camera solving, gsplat MCMC training, 2 MP consistency polishing, and a built-in Float32 WebGL2 3D viewer.
 
